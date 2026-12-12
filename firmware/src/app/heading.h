@@ -36,6 +36,11 @@ void headingUpdate(const ImuState &imu, float trimAxis, int spinSign, uint32_t n
 // [-1, 1]; 0 when the stick is centred. Same as the old updateHeadingDotProduct.
 float headingDot(float tx, float ty);
 
+// Heading minus the direction of the stick vector (tx, ty), in degrees
+// [0, 360): 0 when the heading points along the stick, 180 when opposite.
+// Returns 0 when the stick is centred.
+float headingRelativeDeg(float tx, float ty);
+
 float headingDegrees();
 float headingRateDps();
 

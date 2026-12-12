@@ -117,7 +117,7 @@ void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const Heading
     f.rateDps = h.rateDps;
     f.k = h.k;
     f.spinup = m.in.spinup;
-    f.headingCos = m.in.headingCos;
+    f.headingCos = motorHeadingCos(m.in);
     f.translation = m.in.translation;
     f.tankX = m.in.tankX;
     f.tankY = m.in.tankY;

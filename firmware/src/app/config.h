@@ -28,10 +28,36 @@
 // per ESC, so this is also the DShot frame rate; AM32 is known good at 8 kHz
 // (Betaflight's maximum), higher is untested on the ESC. Heading resolution
 // per loop at 2000 rpm: 12 deg at 1 kHz, 1.5 deg at 8 kHz, 0.75 deg at 16 kHz.
-// Measured 2026-10-24: body ~46 us avg / ~100 us max; 8 kHz = 37 % of core 1
-// with zero late ticks, 16 kHz = 80 % with ~35 late ticks/s, 32 kHz hangs.
+// Measured 2026-11-13 ([env:bench], bare XIAO, RMT output on open pins):
+//   IDF driver send (MOTOR_DSHOT_DIRECT 0): body ~51 us, of which the two
+//     AlfredoDShot::send() calls are ~40 us (~20 us CPU each in rmt_transmit)
+//     and the heading + melty maths ~12 us; ceiling ~16 kHz.
+//   Direct send (MOTOR_DSHOT_DIRECT 1, default): ~6 us per ESC, body ~25 us
+//     (~32 us with the bench profiling on); ceiling ~24 kHz timer-paced,
+//     ~28 kHz spin-paced, both with profiling overhead included.
+// ESP-NOW on core 0 adds ~30 us to the per-second max and nothing to the
+// average. Above the ceiling late ticks appear; the loop no longer hangs the
+// board (setup() ordering fix in main.cpp). The ESC side is untested above
+// 8 kHz.
 #ifndef CONTROL_LOOP_HZ
 #define CONTROL_LOOP_HZ        8000
+#endif
+
+// Loop pacing. 0 = a GPTimer alarm ISR notifies the control task each period
+// (the task sleeps in between, ~10 us ISR + context switch per cycle).
+// 1 = the control task never sleeps and busy-waits on esp_timer_get_time()
+// for the next period: no wake-up latency, but core 1 is fully occupied
+// (nothing else runs there; the Arduino loop task is already deleted).
+#ifndef CONTROL_LOOP_SPIN
+#define CONTROL_LOOP_SPIN      0
+#endif
+
+// BENCH_SIM (bench env only): the control loop ignores the receiver and IMUs
+// and feeds itself a synthetic spinning robot (BENCH_RATE_DPS) with the right
+// stick sweeping round, so every code path of the melty logic runs without
+// hardware attached.
+#ifndef BENCH_RATE_DPS
+#define BENCH_RATE_DPS         12000.0f  // 2000 rpm
 #endif
 
 #define COMMS_TASK_CORE        0
@@ -126,10 +152,10 @@
 #define HEADING_USE_HIGH_G       1      // 1 = 320 g channel (needed above ~540 rpm), 0 = 16 g
 #endif
 #ifndef HEADING_K_MIN
-#define HEADING_K_MIN            244.0f // deg/s per sqrt(m/s^2); r = 55 mm
+#define HEADING_K_MIN            1.0f 
 #endif
 #ifndef HEADING_K_MAX
-#define HEADING_K_MAX            270.0f // r = 45 mm
+#define HEADING_K_MAX            400.0f 
 #endif
 #ifndef HEADING_ACCEL_DEAD_ZONE
 #define HEADING_ACCEL_DEAD_ZONE  4.0f   // m/s^2 below this counts as not spinning
@@ -223,17 +249,45 @@
 #define MOTOR_KILL_US              1800
 #endif
 
-#ifndef MOTOR_HEADING_THRESHOLD
-#define MOTOR_HEADING_THRESHOLD    0.92f  // |cos| above this: stick direction is aligned with heading
+// Translation algorithm, see motor.h:
+//   1 = pulse logic from the Beyblade Melty Brain Kit translate() (default)
+//   0 = legacy stopLogic (symmetric dip/spike inside a cos threshold arc)
+#ifndef MOTOR_STOP_LOGIC
+#define MOTOR_STOP_LOGIC           1
+#endif
+
+// Translation demand D from |right stick|. The kit uses the stick linearly
+// (transpeed = |stick| * 100) with a 40..60 % dead band, i.e. |stick| < 0.2.
+#ifndef MOTOR_TRANSLATION_SQUARED
+#define MOTOR_TRANSLATION_SQUARED  0      // 1 = D is |stick|^2 like the old code ("not square rooted!"), 0 = |stick| (kit)
 #endif
 #ifndef MOTOR_TRANSLATION_DEAD_ZONE
-#define MOTOR_TRANSLATION_DEAD_ZONE 0.1f  // on D (see MOTOR_TRANSLATION_SQUARED)
-#endif
-#ifndef MOTOR_TRANSLATION_SQUARED
-#define MOTOR_TRANSLATION_SQUARED  1      // 1 = D is |stick|^2 like the old code ("not square rooted!"), 0 = |stick|
+#define MOTOR_TRANSLATION_DEAD_ZONE 0.2f  // on D (see MOTOR_TRANSLATION_SQUARED); kit: 0.2, old code: 0.1 on |stick|^2
 #endif
 #ifndef MOTOR_SPINUP_DEAD_ZONE
 #define MOTOR_SPINUP_DEAD_ZONE     0.1f   // no modulation while |spinup| is below this
+#endif
+
+// Pulse logic (MOTOR_STOP_LOGIC 1). Two pulses per revolution, each lasting
+// MOTOR_PULSE_FRACTION of the rotation (kit: percentdecel = 25 -> 90 deg each),
+// centred on the stick direction and 180 deg from it. In a pulse the slowing
+// motor ramps linearly in D from the spin throttle to DECEL_TARGET and the
+// other to ACCEL_TARGET (kit: 0 and full throttle, so at D = 1 the pair is
+// 0 / 1.0 whatever the spin throttle). Both targets are signed like a forward
+// spin; a reversed spin mirrors them.
+#ifndef MOTOR_PULSE_FRACTION
+#define MOTOR_PULSE_FRACTION       0.25f  // of one rotation per pulse, (0, 0.5]
+#endif
+#ifndef MOTOR_PULSE_DECEL_TARGET
+#define MOTOR_PULSE_DECEL_TARGET   0.0f   // slowing motor at D = 1 (kit: 0 = stop)
+#endif
+#ifndef MOTOR_PULSE_ACCEL_TARGET
+#define MOTOR_PULSE_ACCEL_TARGET   1.0f   // speeding motor at D = 1 (kit: 1000 = full)
+#endif
+
+// Legacy logic (MOTOR_STOP_LOGIC 0) only
+#ifndef MOTOR_HEADING_THRESHOLD
+#define MOTOR_HEADING_THRESHOLD    0.92f  // |cos| above this: stick direction is aligned with heading
 #endif
 #ifndef MOTOR_AGGRESSION
 #define MOTOR_AGGRESSION           1.0f   // 0..1, how hard dips/spikes push towards the limits
@@ -241,8 +295,19 @@
 #ifndef MOTOR_REVERSE_THROTTLE
 #define MOTOR_REVERSE_THROTTLE     0      // 1 = braking side may reverse, 0 = only dips
 #endif
+
 #ifndef MOTOR_MAX_THROTTLE
 #define MOTOR_MAX_THROTTLE         0.30f  // hard clamp on |throttle| per motor in every mode; 1.0 for driving
+#endif
+
+// Without MOTORS (bench, no ESCs) each frame is replaced by this many
+// microseconds of busy wait so the control loop timing still includes the
+// send. The real AlfredoDShot::send() returns before the frame is on the wire
+// but costs ~20 us of CPU per ESC in the IDF RMT driver (measured 2026-11-13
+// on unconnected pins), longer than the DShot1200 frame itself (16 bits x
+// 0.83 us = 13.3 us; DShot600 27 us; DShot300 53 us). 0 = no delay.
+#ifndef MOTOR_SIM_SEND_US
+#define MOTOR_SIM_SEND_US          20
 #endif
 
 // DShot: AM32 in 3D mode (48..1047 reverse, 1049..2047 forward, 0 stop).
@@ -253,6 +318,14 @@
 #endif
 #ifndef MOTOR_DSHOT_BIDIR
 #define MOTOR_DSHOT_BIDIR          0
+#endif
+// 1 = after begin(), AlfredoDShot::enableDirectSend(): frames are written
+// straight into the RMT channel memory and started with one register write
+// (~1 us) instead of rmt_transmit() (~20 us of CPU each, measured 2026-11-13).
+// Falls back to the driver if the channel cannot be identified. Needs
+// MOTOR_DSHOT_BIDIR 0. 0 = always use the driver.
+#ifndef MOTOR_DSHOT_DIRECT
+#define MOTOR_DSHOT_DIRECT         1
 #endif
 #ifndef MOTOR_POLES
 #define MOTOR_POLES                14

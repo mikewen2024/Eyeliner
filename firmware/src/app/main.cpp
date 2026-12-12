@@ -20,7 +20,7 @@
 #include "telemetry.h"
 
 /* ---------------------------------------------------------------------------
- * Core 1: heading + motor control only (1 kHz).
+ * Core 1: heading + motor control only (CONTROL_LOOP_HZ).
  *   receiver/IMU snapshots -> heading estimate -> stop-logic registers ->
  *   one DShot frame per ESC. On failsafe the ESCs get zero throttle instead.
  * ------------------------------------------------------------------------- */
@@ -33,10 +33,19 @@ static volatile uint32_t s_controlBusyMaxUs = 0;   // longest loop body since la
 static volatile uint32_t s_controlBusySumUs = 0;   // summed loop body time since last report
 static volatile uint32_t s_controlLateTicks = 0;   // timer ticks that found the task still busy
 static TaskHandle_t      s_controlTaskHandle = nullptr;
+#ifdef BENCH_SIM
+// Per-stage time of the loop body, summed since the last report:
+// 0 inputs (bench synth / snapshots), 1 heading, 2 registers, 3 motor logic + send
+static volatile uint32_t s_profSumUs[4] = {0, 0, 0, 0};
+#define PROF_MARK(i) do { int64_t _n = esp_timer_get_time(); s_profSumUs[i] = s_profSumUs[i] + (uint32_t)(_n - tProf); tProf = _n; } while (0)
+#else
+#define PROF_MARK(i) do { } while (0)
+#endif
 
-// The loop body measures ~50 us; at 32 kHz it never catches up and the board
-// locks up, at 16 kHz it runs at ~80 % with a few late ticks per second
-static_assert(CONTROL_LOOP_HZ >= 100 && CONTROL_LOOP_HZ <= 20000, "CONTROL_LOOP_HZ out of range (loop body ~50 us)");
+// The loop body measures ~50 us; at 32 kHz the timer-paced loop never catches
+// up and the board locks up, at 16 kHz it runs at ~80 % with a few late ticks
+// per second. Rates above 20 kHz are for the bench sweep (see platformio.ini).
+static_assert(CONTROL_LOOP_HZ >= 100 && CONTROL_LOOP_HZ <= 100000, "CONTROL_LOOP_HZ out of range");
 
 // GPTimer alarm, on core 1 (registered from the control task): wake the loop
 static bool IRAM_ATTR onControlTimer(gptimer_handle_t, const gptimer_alarm_event_data_t *, void *) {
@@ -66,13 +75,75 @@ static bool startControlTimer() {
 
 static volatile bool     s_motorsOk = false;
 
+#ifdef BENCH_SIM
+// Synthetic inputs for the bench: a live link in melty mode at ~2/3 spin
+// throttle, right stick circling at 1 Hz (so the pulse windows and the dead
+// zone both get exercised), and an IMU reading that integrates to
+// BENCH_RATE_DPS through the real heading estimate, refreshed every
+// IMU_READ_INTERVAL_MS like the real one.
+static void benchInputs(ReceiverState &rx, ImuState &imu, uint32_t nowUs) {
+  memset(&rx, 0, sizeof(rx));
+  rx.safe = rx.linkUp = true;
+  float ph = (float)(nowUs % 1000000u) * 6.2831853e-6f;
+  float r = 0.5f + 0.5f * sinf(ph * 0.1f);  // radius drifts through the dead zone
+  rx.raw[RX_RIGHT_X] = 1500 + (int)(500.0f * r * cosf(ph));
+  rx.raw[RX_RIGHT_Y] = 1500 + (int)(500.0f * r * sinf(ph));
+  rx.raw[RX_LEFT_X] = 1500;
+  rx.raw[RX_LEFT_Y] = 1700;
+  for (int i = 0; i < RX_AXIS_COUNT; i++) rx.axis[i] = rxRemap(rx.raw[i]);
+  for (int i = 0; i < 6; i++) rx.aux[i] = 1500;
+  rx.aux[MOTOR_MODE_CHANNEL - 5] = 1000;  // melty
+  rx.aux[MOTOR_KILL_CHANNEL - 5] = 1000;  // not killed
+  rx.seq = nowUs / 10000;                 // "new frame" every 10 ms
+
+  static ImuState fake = {};
+  static uint32_t lastUs = 0;
+  if (nowUs - lastUs >= IMU_READ_INTERVAL_MS * 1000u) {
+    lastUs = nowUs;
+    // rate = K * sqrt(a) -> a = (rate / K)^2 at the mid K
+    float k = 0.5f * (HEADING_K_MIN + HEADING_K_MAX);
+    float a = (BENCH_RATE_DPS / k) * (BENCH_RATE_DPS / k);
+    for (int i = 0; i < IMU_COUNT; i++) {
+      fake.imu[i].present = true;
+      fake.imu[i].accelHg[HEADING_AXIS] = a;
+      fake.imu[i].accel[HEADING_AXIS] = a;
+    }
+    fake.seq++;
+    fake.sampleUs = nowUs;
+  }
+  imu = fake;
+}
+#endif
+
 static void controlTask(void *) {
+  // Let setup()/loop() on the Arduino loop task (same core, lower priority)
+  // finish and delete itself before this task can monopolise core 1
+  vTaskDelay(pdMS_TO_TICKS(20));
   s_controlCore = xPortGetCoreID();
   s_controlTaskHandle = xTaskGetCurrentTaskHandle();
   headingReset();
   s_motorsOk = motorInit();
+#if CONTROL_LOOP_SPIN
+  const bool timerOk = false;
+  const int64_t periodUs = 1000000 / CONTROL_LOOP_HZ;
+  int64_t nextUs = esp_timer_get_time() + periodUs;
+#else
   bool timerOk = startControlTimer();
+#endif
   for (;;) {
+#if CONTROL_LOOP_SPIN
+    // Busy-wait for the next period. If the previous iteration overran, count
+    // the periods skipped as late ticks and re-align
+    int64_t now = esp_timer_get_time();
+    if (now > nextUs) {
+      uint32_t missed = (uint32_t)((now - nextUs) / periodUs);
+      s_controlLateTicks = s_controlLateTicks + missed;
+      nextUs += (int64_t)missed * periodUs;
+    }
+    while (esp_timer_get_time() < nextUs) {
+    }
+    nextUs += periodUs;
+#else
     // Block until the timer fires. A count above 1 means ticks were missed
     // while the previous iteration was still running; fall back to a 1 ms
     // delay if the timer never started
@@ -82,9 +153,18 @@ static void controlTask(void *) {
     } else {
       vTaskDelay(1);
     }
+#endif
     uint32_t t0 = micros();
+#ifdef BENCH_SIM
+    int64_t tProf = esp_timer_get_time();
+    ReceiverState rx;
+    ImuState imu;
+    benchInputs(rx, imu, t0);
+#else
     ReceiverState rx = receiverGet();
     ImuState imu = imuGet();
+#endif
+    PROF_MARK(0);
 
     // Drive mode from SB; melty flipped spins the other way, so the heading
     // integrates with the opposite sign
@@ -92,21 +172,26 @@ static void controlTask(void *) {
 
     // Heading: one radial high-g axis, rate constant K set by S1 (CH10)
     headingUpdate(imu, rxAuxAxis(rx, RX_CH_S1), motorSpinSign(mode), micros());
+    PROF_MARK(1);
 
     // Kill: receiver failsafe, or SC held high
     bool killSwitch = rxChannelUs(rx, MOTOR_KILL_CHANNEL) > MOTOR_KILL_US;
     if (rx.safe && !killSwitch) {
-      // Registers: mode; melty spin throttle (own dead zone + scale), heading .
-      // right stick direction, |right stick|; tank axes (own dead zone)
+      // Registers: mode; melty spin throttle (own dead zone + scale), heading
+      // relative to the right stick direction, |right stick|; tank axes (own
+      // dead zone)
       float tx = rx.axis[RX_RIGHT_X], ty = rx.axis[RX_RIGHT_Y];
       float spinup = motorSpinupFromUs(rxChannelUs(rx, MOTOR_SPINUP_CHANNEL));
       motorSetMode(mode);
-      motorSetInputs(spinup, headingDot(tx, ty), sqrtf(tx * tx + ty * ty));
+      motorSetInputs(spinup, headingRelativeDeg(tx, ty), sqrtf(tx * tx + ty * ty));
       motorSetTankInputs(motorTankAxisFromUs(rx.raw[RX_RIGHT_X]), motorTankAxisFromUs(rx.raw[RX_RIGHT_Y]));
+      PROF_MARK(2);
       motorStopLogic();
     } else {
+      PROF_MARK(2);
       motorKill();
     }
+    PROF_MARK(3);
     s_controlRxSeq = rx.seq;
     s_controlLoops = s_controlLoops + 1;
     uint32_t busy = micros() - t0;
@@ -168,12 +253,16 @@ static void commsTask(void *) {
     static uint32_t lastStatsMs = 0, lastControlLoops = 0, lastUartBytes = 0;
     uint32_t nowMs = millis();
     if (nowMs - lastStatsMs >= 1000) {
+      // Scale the counts to a true per-second figure: a slow comms iteration
+      // (I2C timeout, serial) can stretch the window well past 1000 ms
+      uint32_t elapsedMs = nowMs - lastStatsMs;
       lastStatsMs = nowMs;
       uint32_t cl = s_controlLoops;
       ReceiverState rxs = receiverGet();
-      stats.commsLoopsPerS = (uint16_t)loops;
+      stats.commsLoopsPerS = (uint16_t)((uint64_t)loops * 1000 / elapsedMs);
       stats.commsBusyMaxUs = (uint16_t)(busyMax > 65535 ? 65535 : busyMax);
-      stats.controlLoopsPerS = (uint16_t)(cl - lastControlLoops);
+      uint32_t controlPerS = (uint32_t)((uint64_t)(cl - lastControlLoops) * 1000 / elapsedMs);
+      stats.controlLoopsPerS = (uint16_t)(controlPerS > 65535 ? 65535 : controlPerS);
       stats.controlBusyMaxUs = (uint16_t)(s_controlBusyMaxUs > 65535 ? 65535 : s_controlBusyMaxUs);
       stats.controlLatePerS = (uint16_t)(s_controlLateTicks > 65535 ? 65535 : s_controlLateTicks);
       stats.uartBytesPerS = (uint16_t)(rxs.uartBytes - lastUartBytes);
@@ -181,10 +270,30 @@ static void commsTask(void *) {
       uint32_t n = cl - lastControlLoops, sum = s_controlBusySumUs;
       Serial.printf("[cores] comms core %d: %lu loops/s, busy avg %lu us max %lu us, uart %lu B/s | "
                     "control core %d: %lu loops/s (target %d), busy avg %lu us max %lu us, late ticks %lu | motors %s\n",
-                    xPortGetCoreID(), (unsigned long)loops, (unsigned long)(loops ? busySum / loops : 0),
-                    (unsigned long)busyMax, (unsigned long)stats.uartBytesPerS, s_controlCore, (unsigned long)n,
+                    xPortGetCoreID(), (unsigned long)stats.commsLoopsPerS, (unsigned long)(loops ? busySum / loops : 0),
+                    (unsigned long)busyMax, (unsigned long)stats.uartBytesPerS, s_controlCore, (unsigned long)controlPerS,
                     CONTROL_LOOP_HZ, (unsigned long)(n ? sum / n : 0), (unsigned long)s_controlBusyMaxUs,
                     (unsigned long)s_controlLateTicks, s_motorsOk ? "ok" : "INIT FAILED");
+#ifdef MOTORS
+      {
+        MotorOutputs mo = motorGet();
+        Serial.printf("[dshot] send path: ESC1 %s, ESC2 %s\n",
+                      mo.rmtChannel[0] >= 0 ? "direct" : "driver", mo.rmtChannel[1] >= 0 ? "direct" : "driver");
+        if (mo.rmtChannel[0] >= 0 || mo.rmtChannel[1] >= 0)
+          Serial.printf("[dshot] RMT TX channels %d %d\n", mo.rmtChannel[0], mo.rmtChannel[1]);
+      }
+#endif
+#ifdef BENCH_SIM
+      {
+        uint32_t ss, sm, sn;
+        motorBenchSendStats(ss, sm, sn, true);
+        Serial.printf("[prof] per loop: inputs %.1f us, heading %.1f us, registers %.1f us, logic+send %.1f us | per ESC send avg %.1f us max %lu us (%lu sends)\n",
+                      n ? (float)s_profSumUs[0] / n : 0.0f, n ? (float)s_profSumUs[1] / n : 0.0f,
+                      n ? (float)s_profSumUs[2] / n : 0.0f, n ? (float)s_profSumUs[3] / n : 0.0f,
+                      sn ? (float)ss / sn : 0.0f, (unsigned long)sm, (unsigned long)sn);
+        for (int i = 0; i < 4; i++) s_profSumUs[i] = 0;
+      }
+#endif
       LedState led = ledsGet();
       static const char *ledModeName[] = {"melty", "tank", "failsafe"};
       Serial.printf("[led] %s rgb %3u %3u %3u arc %d | %lu frames | PCA9570 %s\n",
@@ -220,9 +329,9 @@ static void commsTask(void *) {
                     h.rateDps, h.headingDeg, h.k, (unsigned long)h.samples);
       MotorOutputs m = motorGet();
       static const char *modeName[] = {"melty", "tank ", "flip "};
-      Serial.printf("[mot] %s %s spin %+.2f cos %+.2f mag %.2f tank %+.2f %+.2f | D %.2f M %+.0f mod %+.2f | m1 %+.2f m2 %+.2f | dshot %4u %4u | %s%s | %lu frames\n",
-                    m.killed ? "KILL" : "run ", modeName[m.in.mode <= 2 ? m.in.mode : 0], m.in.spinup, m.in.headingCos,
-                    m.in.translation, m.in.tankX, m.in.tankY, m.D, m.M, m.modulation, m.throttle[0], m.throttle[1],
+      Serial.printf("[mot] %s %s spin %+.2f rel %5.1f cos %+.2f mag %.2f tank %+.2f %+.2f | D %.2f M %+.0f mod %+.2f | m1 %+.2f m2 %+.2f | dshot %4u %4u | %s%s | %lu frames\n",
+                    m.killed ? "KILL" : "run ", modeName[m.in.mode <= 2 ? m.in.mode : 0], m.in.spinup, m.in.headingRelDeg,
+                    motorHeadingCos(m.in), m.in.translation, m.in.tankX, m.in.tankY, m.D, m.M, m.modulation, m.throttle[0], m.throttle[1],
                     m.dshot[0], m.dshot[1],
 #ifdef MOTORS
                     m.armed[0] ? "armed " : "arming ", m.armed[1] ? "armed" : "arming",
@@ -241,10 +350,13 @@ static void commsTask(void *) {
 }
 
 void setup() {
-  xTaskCreatePinnedToCore(controlTask, "control", CONTROL_TASK_STACK, nullptr, CONTROL_TASK_PRIORITY, nullptr,
-                          CONTROL_TASK_CORE);
+  // Comms first: setup() runs on Arduino's loop task on core 1, and a control
+  // loop that saturates core 1 (>= 20 kHz) would otherwise starve setup()
+  // before the comms task exists, leaving the board silent
   xTaskCreatePinnedToCore(commsTask, "comms", COMMS_TASK_STACK, nullptr, COMMS_TASK_PRIORITY, nullptr,
                           COMMS_TASK_CORE);
+  xTaskCreatePinnedToCore(controlTask, "control", CONTROL_TASK_STACK, nullptr, CONTROL_TASK_PRIORITY, nullptr,
+                          CONTROL_TASK_CORE);
 }
 
 void loop() {

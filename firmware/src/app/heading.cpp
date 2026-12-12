@@ -52,8 +52,12 @@ void headingUpdate(const ImuState &imu, float trimAxis, int spinSign, uint32_t n
   if (s_haveTime) {
     float dt = (float)(nowUs - s_lastUs) * 1e-6f;
     float step = (spinSign < 0 ? -s_state.rateDps : s_state.rateDps) * dt;
-    s_state.headingDeg = fmodf(s_state.headingDeg + step, 360.0f);
-    if (s_state.headingDeg < 0.0f) s_state.headingDeg += 360.0f;
+    float h = s_state.headingDeg + step;
+    // Wrap by subtraction: a step is far below 360 deg, and fmodf is a slow
+    // software routine on this core
+    while (h >= 360.0f) h -= 360.0f;
+    while (h < 0.0f) h += 360.0f;
+    s_state.headingDeg = h;
   }
   s_lastUs = nowUs;
   s_haveTime = true;
@@ -69,6 +73,15 @@ float headingDot(float tx, float ty) {
   float hx = cosf(kRadPerDeg * s_state.headingDeg);
   float hy = sinf(kRadPerDeg * s_state.headingDeg);
   return (tx * hx + ty * hy) / mag;
+}
+
+float headingRelativeDeg(float tx, float ty) {
+  if (tx == 0.0f && ty == 0.0f) return 0.0f;
+  float stickDeg = atan2f(ty, tx) * (180.0f / 3.14159265f);  // (-180, 180]
+  float rel = s_state.headingDeg - stickDeg;                  // (-180, 540)
+  if (rel < 0.0f) rel += 360.0f;
+  else if (rel >= 360.0f) rel -= 360.0f;
+  return rel;
 }
 
 float headingDegrees() { return s_state.headingDeg; }

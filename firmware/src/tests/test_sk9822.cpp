@@ -59,6 +59,9 @@
 #ifndef SK_BRIGHTNESS
 #define SK_BRIGHTNESS 8                 // 5-bit global brightness, 0..31
 #endif
+#ifndef SK_CYCLE
+#define SK_CYCLE 1
+#endif
 #ifndef SK_BLINK_MS
 #define SK_BLINK_MS 1000
 #endif
@@ -282,7 +285,7 @@ void setup() {
 static const struct { const char *name; uint8_t r, g, b; } kColours[] = {
   {"RED", 255, 0, 0}, {"GREEN", 0, 255, 0}, {"BLUE", 0, 0, 255}, {"WHITE", 255, 255, 255}};
 static int  g_colour = 0;       // index into kColours
-static bool g_cycle  = true;    // advance colour on every "on" period
+static bool g_cycle  = SK_CYCLE != 0;  // advance colour on every "on" period (-D SK_CYCLE=0 locks kColours[0] = red)
 
 void loop() {
   static uint32_t last = 0;
