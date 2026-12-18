@@ -13,6 +13,7 @@
 
 #include <stdint.h>
 
+#include "esc_telem.h"
 #include "heading.h"
 #include "imu.h"
 #include "leds.h"
@@ -22,7 +23,7 @@
 
 #define TELEM_MAGIC0      'E'
 #define TELEM_MAGIC1      'Y'
-#define TELEM_VERSION     3
+#define TELEM_VERSION     4
 #define TELEM_TYPE_FAST   1
 #define TELEM_TYPE_SLOW   2
 
@@ -33,6 +34,7 @@
 #define TELEM_FLAG_ARMED_1   (1u << 3)
 #define TELEM_FLAG_ARMED_2   (1u << 4)
 #define TELEM_FLAG_LED_ARC   (1u << 5)
+#define TELEM_FLAG_HDG_IMU_B (1u << 6)  // v4: heading estimate is using IMU 0x6B (else 0x6A or none)
 
 struct __attribute__((packed)) TelemHeader {
   uint8_t  magic0, magic1;   // 'E', 'Y'
@@ -46,6 +48,16 @@ struct __attribute__((packed)) TelemImu {
   float accel[3];            // m/s^2
   float gyro[3];             // dps
   float accelHg[3];          // m/s^2
+};
+
+// v4: per-ESC AM32 serial telemetry
+struct __attribute__((packed)) TelemEsc {
+  uint32_t erpm;
+  uint16_t voltsCv;          // V * 100
+  uint16_t ampsCa;           // A * 100 (bogus on ESCs without a shunt)
+  uint16_t mAh;
+  uint8_t  tempC;
+  uint8_t  ageDs;            // deciseconds since the last packet, 255 = none / stale
 };
 
 // Group 1
@@ -72,6 +84,7 @@ struct __attribute__((packed)) TelemFast {
   uint32_t imuSeq;
   uint32_t rxSeq;
   float    vbatV;            // v3: VCC_HV, volts, sampled every VBAT_INTERVAL_MS
+  TelemEsc esc[2];           // v4: ESC1, ESC2
 };
 
 // Loop statistics gathered by main.cpp once a second
@@ -104,6 +117,8 @@ struct __attribute__((packed)) TelemSlow {
   uint8_t  pad;
   uint16_t controlLatePerS;  // v2: control loop ticks missed per second
   uint16_t controlLoopHz;    // v2: configured CONTROL_LOOP_HZ
+  uint32_t escPackets[2];    // v4: CRC-clean ESC telemetry packets since boot
+  uint32_t escCrcErrors[2];  // v4: rejected ESC telemetry packets
 };
 
 static_assert(sizeof(TelemFast) <= 250, "TelemFast exceeds one ESP-NOW frame");
@@ -122,7 +137,7 @@ bool telemetryInit();
 // Applies the SA enable switch (starting/stopping the radio) and sends whichever
 // groups are due. Call from the comms loop.
 void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const HeadingState &h, const MotorOutputs &m,
-                     const LedState &led, const PowerState &pwr, const SystemStats &stats);
+                     const LedState &led, const PowerState &pwr, const EscTelemState &esc, const SystemStats &stats);
 
 TelemetryStats telemetryStats();
 

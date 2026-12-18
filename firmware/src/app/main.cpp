@@ -11,6 +11,7 @@
 #include "driver/gptimer.h"
 
 #include "config.h"
+#include "esc_telem.h"
 #include "heading.h"
 #include "imu.h"
 #include "leds.h"
@@ -218,6 +219,7 @@ static void commsTask(void *) {
   int imus = imuInit();
   bool ledsOk = ledsInit();  // after imuInit: needs Wire
   powerInit();
+  escTelemInit();
 #ifdef ESP_NOW
   bool telemOk = telemetryInit();
 #else
@@ -245,8 +247,9 @@ static void commsTask(void *) {
     imuUpdate();
     ledsUpdate(headingGet(), motorGet());
     powerUpdate();
+    escTelemUpdate();
 #ifdef ESP_NOW
-    telemetryUpdate(receiverGet(), imuGet(), headingGet(), motorGet(), ledsGet(), powerGet(), stats);
+    telemetryUpdate(receiverGet(), imuGet(), headingGet(), motorGet(), ledsGet(), powerGet(), escTelemGet(), stats);
 #endif
 
     // Once a second: loop statistics (for telemetry and the DISPLAY_SERIAL line)
@@ -325,8 +328,9 @@ static void commsTask(void *) {
     if (nowMs - lastHeadingMs >= HEADING_TELEM_PERIOD_MS) {
       lastHeadingMs = nowMs;
       HeadingState h = headingGet();
-      Serial.printf("[hdg] a %+6.2f m/s2 | rate %7.1f dps | heading %6.1f deg | K %5.1f | samples %lu\n", h.accel,
-                    h.rateDps, h.headingDeg, h.k, (unsigned long)h.samples);
+      Serial.printf("[hdg] imu %s | a %+6.2f m/s2 | rate %7.1f dps | heading %6.1f deg | K %5.1f | samples %lu\n",
+                    h.imuIndex == 0 ? "0x6A" : h.imuIndex == 1 ? "0x6B" : "NONE", h.accel, h.rateDps, h.headingDeg, h.k,
+                    (unsigned long)h.samples);
       MotorOutputs m = motorGet();
       static const char *modeName[] = {"melty", "tank ", "flip "};
       Serial.printf("[mot] %s %s spin %+.2f rel %5.1f cos %+.2f mag %.2f tank %+.2f %+.2f | D %.2f M %+.0f mod %+.2f | m1 %+.2f m2 %+.2f | dshot %4u %4u | %s%s | %lu frames\n",
@@ -339,6 +343,17 @@ static void commsTask(void *) {
                     "MOTORS off", "",
 #endif
                     (unsigned long)m.frames);
+    }
+    static uint32_t lastEscMs = 0;
+    if (nowMs - lastEscMs >= ESC_TELEM_PERIOD_MS) {
+      lastEscMs = nowMs;
+      EscTelemState es = escTelemGet();
+      for (int i = 0; i < 2; i++) {
+        const EscTelem &e = es.esc[i];
+        Serial.printf("[esc%d] %s %3uC %5.2fV %6.2fA %5u mAh erpm %6lu rpm %7.0f | %lu pkts %lu bad\n", i + 1,
+                      e.valid ? "ok  " : "----", e.tempC, e.volts, e.amps, e.mAh, (unsigned long)e.erpm, e.rpm,
+                      (unsigned long)e.packets, (unsigned long)e.crcErrors);
+      }
     }
 #endif
     uint32_t busy = micros() - tLoop;

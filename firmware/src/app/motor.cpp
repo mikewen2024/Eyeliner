@@ -19,7 +19,8 @@ static_assert(MOTOR_2_DIRECTION == 1 || MOTOR_2_DIRECTION == -1, "MOTOR_2_DIRECT
 static_assert(MOTOR_MODE_LOW_US < MOTOR_MODE_HIGH_US, "MOTOR_MODE_LOW_US must be below MOTOR_MODE_HIGH_US");
 static_assert(TANK_DEAD_ZONE_US >= 0 && TANK_DEAD_ZONE_US < 500, "TANK_DEAD_ZONE_US in [0, 500)");
 static_assert(TANK_MAX_THROTTLE > 0.0f && TANK_MAX_THROTTLE <= 1.0f, "TANK_MAX_THROTTLE in (0, 1]");
-static_assert(MOTOR_STOP_LOGIC == 0 || MOTOR_STOP_LOGIC == 1, "MOTOR_STOP_LOGIC is 0 (legacy) or 1 (pulse)");
+static_assert(MOTOR_STOP_LOGIC == 0 || MOTOR_STOP_LOGIC == 1, "MOTOR_STOP_LOGIC is 0 (original) or 1 (pulse)");
+static_assert(MOTOR_TRANSLATION_DEAD_ZONE >= 0.0f && MOTOR_TRANSLATION_DEAD_ZONE < 1.0f, "MOTOR_TRANSLATION_DEAD_ZONE in [0, 1)");
 static_assert(MOTOR_PULSE_FRACTION > 0.0f && MOTOR_PULSE_FRACTION <= 0.5f, "MOTOR_PULSE_FRACTION in (0, 0.5]");
 static_assert(MOTOR_PULSE_DECEL_TARGET >= -1.0f && MOTOR_PULSE_DECEL_TARGET <= 1.0f, "MOTOR_PULSE_DECEL_TARGET in [-1, 1]");
 static_assert(MOTOR_PULSE_ACCEL_TARGET >= -1.0f && MOTOR_PULSE_ACCEL_TARGET <= 1.0f, "MOTOR_PULSE_ACCEL_TARGET in [-1, 1]");
@@ -159,14 +160,17 @@ static void tankLogic(const MotorInputs &in) {
   sendFrames(t);
 }
 
-// Translation demand D with its dead zone (shared by both algorithms)
+// Translation demand D (shared by both algorithms): |stick| (already capped
+// at 1, so corners equal edges) -> 0 inside the dead zone, linear to 1 at the
+// edge, optionally squared
 static float translationDemand(const MotorInputs &in) {
+  float ramp = (in.translation - MOTOR_TRANSLATION_DEAD_ZONE) / (1.0f - MOTOR_TRANSLATION_DEAD_ZONE);
+  ramp = clampf(ramp, 0.0f, 1.0f);
 #if MOTOR_TRANSLATION_SQUARED
-  float D = in.translation * in.translation;
+  return ramp * ramp;
 #else
-  float D = in.translation;
+  return ramp;
 #endif
-  return D < MOTOR_TRANSLATION_DEAD_ZONE ? 0.0f : D;
 }
 
 #if MOTOR_STOP_LOGIC == 1
@@ -208,13 +212,18 @@ static void pulseLogic(const MotorInputs &in, float D, float t[2], float &M, flo
   }
 }
 #else
-// Legacy stopLogic: symmetric dip/spike of D*spinup while |heading . stick| is
-// above MOTOR_HEADING_THRESHOLD (same arc either side of the heading).
+// Original stopLogic (original_code/Motor_Control.ino): symmetric dip/rise of
+// D*spinup while |heading . stick| is above MOTOR_HEADING_THRESHOLD (same arc
+// either side of the heading); outside the arc both motors sit at spinup.
 static void legacyLogic(const MotorInputs &in, float D, float t[2], float &M, float &modulation) {
   float headingCos = motorHeadingCos(in);
-  M = 0.0f;
-  if (headingCos > MOTOR_HEADING_THRESHOLD) M = 1.0f;
-  else if (-headingCos > MOTOR_HEADING_THRESHOLD) M = -1.0f;
+  // TEMPORARY (2026-12-17 bench test): the threshold arc is commented out so
+  // the modulation follows the cosine smoothly over the whole revolution.
+  // Restore the block below to get the original +-1 arc back.
+  M = headingCos;
+  // M = 0.0f;
+  // if (headingCos > MOTOR_HEADING_THRESHOLD) M = 1.0f;
+  // else if (-headingCos > MOTOR_HEADING_THRESHOLD) M = -1.0f;
 
 #if MOTOR_REVERSE_THROTTLE
   float amplitude = MOTOR_AGGRESSION * (fabsf(in.spinup) + 1.0f);

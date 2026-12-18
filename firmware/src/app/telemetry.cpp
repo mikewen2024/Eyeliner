@@ -89,9 +89,19 @@ static void send(const void *frame, size_t len, uint32_t &sentCounter) {
 }
 
 void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const HeadingState &h, const MotorOutputs &m,
-                     const LedState &led, const PowerState &pwr, const SystemStats &stats) {
-  if (!s_ready) return;
+                     const LedState &led, const PowerState &pwr, const EscTelemState &esc, const SystemStats &stats) {
   uint32_t now = millis();
+  // Init can fail early in boot (WiFi driver not up yet): keep retrying once
+  // a second rather than staying silent for the whole run
+  if (!s_ready) {
+    static uint32_t lastTryMs = 0;
+    if (now - lastTryMs < 1000) return;
+    lastTryMs = now;
+    if (!radioStart()) return;
+    s_ready = true;
+    s_stats.enabled = true;
+    s_nextFastMs = s_nextSlowMs = now;
+  }
 
   // SA switch: start or stop the radio on a change, then send nothing while off
   bool enable = rxChannelUs(rx, TELEM_ENABLE_CHANNEL) > TELEM_ENABLE_US;
@@ -130,7 +140,8 @@ void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const Heading
     f.mode = m.in.mode;
     f.flags = (rx.safe ? TELEM_FLAG_RX_SAFE : 0) | (rx.linkUp ? TELEM_FLAG_LINK_UP : 0) |
               (m.killed ? TELEM_FLAG_KILLED : 0) | (m.armed[0] ? TELEM_FLAG_ARMED_1 : 0) |
-              (m.armed[1] ? TELEM_FLAG_ARMED_2 : 0) | (led.arcOn ? TELEM_FLAG_LED_ARC : 0);
+              (m.armed[1] ? TELEM_FLAG_ARMED_2 : 0) | (led.arcOn ? TELEM_FLAG_LED_ARC : 0) |
+              (h.imuIndex == 1 ? TELEM_FLAG_HDG_IMU_B : 0);
     f.lq = rx.lq;
     f.rssi = rx.rssi;
     for (int i = 0; i < 4; i++) f.rawCh[i] = (int16_t)rx.raw[i];
@@ -144,6 +155,16 @@ void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const Heading
     f.imuSeq = imu.seq;
     f.rxSeq = rx.seq;
     f.vbatV = pwr.vbatV;
+    for (int n = 0; n < 2; n++) {
+      const EscTelem &e = esc.esc[n];
+      f.esc[n].erpm = e.erpm;
+      f.esc[n].voltsCv = (uint16_t)(e.volts * 100.0f + 0.5f);
+      f.esc[n].ampsCa = (uint16_t)(e.amps * 100.0f + 0.5f);
+      f.esc[n].mAh = e.mAh;
+      f.esc[n].tempC = e.tempC;
+      uint32_t age = (now - e.lastMs) / 100;
+      f.esc[n].ageDs = (uint8_t)(!e.valid ? 255 : (age > 254 ? 254 : age));
+    }
     send(&f, sizeof(f), s_stats.sentFast);
   }
 
@@ -176,6 +197,10 @@ void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const Heading
     s.pcaOk = led.pcaOk;
     s.controlLatePerS = stats.controlLatePerS;
     s.controlLoopHz = (uint16_t)CONTROL_LOOP_HZ;
+    for (int n = 0; n < 2; n++) {
+      s.escPackets[n] = esc.esc[n].packets;
+      s.escCrcErrors[n] = esc.esc[n].crcErrors;
+    }
     send(&s, sizeof(s), s_stats.sentSlow);
   }
 }

@@ -325,6 +325,10 @@ void setup() {
 #endif
 
   Serial.begin(115200);
+  // Never block the frame loop on a host that is not draining the port: with
+  // the default timeout a status line or raw dump can stall DShot for seconds
+  // and the ESC drops its input detection ("no input" beeps)
+  Serial.setTxTimeoutMs(0);
   uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 3000) delay(10);
 

@@ -26,11 +26,13 @@ import serial.tools.list_ports
 
 # --- Frame layout: keep in sync with firmware/src/app/telemetry.h -------------------
 MAGIC = (ord("E"), ord("Y"))
-VERSION = 3
+VERSION = 4
+MOTOR_POLES = 14
 TYPE_FAST, TYPE_SLOW = 1, 2
 HDR_FMT = "<BBBBHH"  # magic0 magic1 type version len seq
 
-FAST_FMT = HDR_FMT + "I" + "fff" + "fffff" + "ff" + "ff" + "HH" + "BBBB" + "4h" + "18f" + "II" + "f"
+ESC_FMT = "IHHHBB"  # erpm, volts*100, amps*100, mAh, temp C, age (0.1 s, 255 = none)
+FAST_FMT = HDR_FMT + "I" + "fff" + "fffff" + "ff" + "ff" + "HH" + "BBBB" + "4h" + "18f" + "II" + "f" + ESC_FMT * 2
 FAST_FIELDS = (
     ["magic0", "magic1", "type", "version", "len", "seq", "t_ms",
      "heading_deg", "rate_dps", "k",
@@ -40,8 +42,11 @@ FAST_FIELDS = (
      "ch_left_x", "ch_left_y", "ch_right_y", "ch_right_x"]
     + [f"imu{n}_{q}_{a}" for n in ("A", "B") for q in ("acc", "gyr", "hg") for a in "xyz"]
     + ["imu_seq", "rx_seq", "vbat_v"]
+    + [f"esc{n}_{q}" for n in (1, 2) for q in ("erpm", "v_cv", "a_ca", "mah", "temp_c", "age_ds")]
 )
-SLOW_FMT = HDR_FMT + "I" + "f" + "H" + "f" + "ff" + "HHHHH" + "II" + "I" + "I" + "II" + "I" + "BBBB" + "HH"
+# Derived from the fast frame after decoding (appended to the CSV and plottable)
+FAST_DERIVED = ["esc1_rpm", "esc2_rpm", "esc1_v", "esc2_v", "hdg_imu"]
+SLOW_FMT = HDR_FMT + "I" + "f" + "H" + "f" + "ff" + "HHHHH" + "II" + "I" + "I" + "II" + "I" + "BBBB" + "HH" + "IIII"
 SLOW_FIELDS = [
     "magic0", "magic1", "type", "version", "len", "seq", "t_ms",
     "vbat_v", "vbat_sense_mv", "chip_temp_c", "imuA_temp_c", "imuB_temp_c",
@@ -49,12 +54,13 @@ SLOW_FIELDS = [
     "imuA_errors", "imuB_errors", "led_frames", "motor_frames", "espnow_sent", "espnow_failed",
     "free_heap", "led_mode", "imu_present_mask", "pca_ok", "pad",
     "control_late_s", "control_loop_hz",
+    "esc1_packets", "esc2_packets", "esc1_crc_errors", "esc2_crc_errors",
 ]
 assert len(FAST_FIELDS) == len(struct.unpack(FAST_FMT, bytes(struct.calcsize(FAST_FMT))))
 assert len(SLOW_FIELDS) == len(struct.unpack(SLOW_FMT, bytes(struct.calcsize(SLOW_FMT))))
 FAST_LEN, SLOW_LEN = struct.calcsize(FAST_FMT), struct.calcsize(SLOW_FMT)
 
-FLAG_RX_SAFE, FLAG_LINK_UP, FLAG_KILLED, FLAG_ARMED_1, FLAG_ARMED_2, FLAG_LED_ARC = (1 << i for i in range(6))
+FLAG_RX_SAFE, FLAG_LINK_UP, FLAG_KILLED, FLAG_ARMED_1, FLAG_ARMED_2, FLAG_LED_ARC, FLAG_HDG_IMU_B = (1 << i for i in range(7))
 MODE_NAMES = {0: "melty", 1: "tank", 2: "flip"}
 
 DONGLE_SERIAL = "E0:72:A1:F7:D0:E8"   # the telemetry XIAO
@@ -116,7 +122,13 @@ class Decoder:
         if (m0, m1) != MAGIC or ver != VERSION or ln != len(frame):
             return None
         if typ == TYPE_FAST and ln == FAST_LEN:
-            return dict(zip(FAST_FIELDS, struct.unpack(FAST_FMT, frame)))
+            d = dict(zip(FAST_FIELDS, struct.unpack(FAST_FMT, frame)))
+            for n in (1, 2):
+                stale = d[f"esc{n}_age_ds"] == 255
+                d[f"esc{n}_rpm"] = float("nan") if stale else d[f"esc{n}_erpm"] * 2.0 / MOTOR_POLES
+                d[f"esc{n}_v"] = float("nan") if stale else d[f"esc{n}_v_cv"] / 100.0
+            d["hdg_imu"] = "B" if d["flags"] & FLAG_HDG_IMU_B else "A"
+            return d
         if typ == TYPE_SLOW and ln == SLOW_LEN:
             return dict(zip(SLOW_FIELDS, struct.unpack(SLOW_FMT, frame)))
         return None
@@ -130,7 +142,7 @@ class Logger:
                       TYPE_SLOW: os.path.join(logdir, f"{stamp}_slow.csv")}
         self.files, self.writers = {}, {}
         extra = ["host_time", "host_s", "dongle_rssi"]
-        for typ, fields in ((TYPE_FAST, FAST_FIELDS), (TYPE_SLOW, SLOW_FIELDS)):
+        for typ, fields in ((TYPE_FAST, FAST_FIELDS + FAST_DERIVED), (TYPE_SLOW, SLOW_FIELDS)):
             f = open(self.paths[typ], "w", newline="")
             w = csv.writer(f)
             w.writerow(extra + fields[2:])  # drop the magic bytes
@@ -140,7 +152,7 @@ class Logger:
 
     def write(self, fr):
         now = time.time()
-        fields = FAST_FIELDS if fr["type"] == TYPE_FAST else SLOW_FIELDS
+        fields = FAST_FIELDS + FAST_DERIVED if fr["type"] == TYPE_FAST else SLOW_FIELDS
         row = [dt.datetime.fromtimestamp(now).isoformat(timespec="milliseconds"), f"{now - self.t0:.3f}",
                fr["dongle_rssi"]] + [fr[k] for k in fields[2:]]
         self.writers[fr["type"]].writerow(row)
@@ -232,17 +244,19 @@ def run_plot(history, slow_state, stats, window, stop):
     from matplotlib.animation import FuncAnimation
 
     plt.rcParams["toolbar"] = "None"
-    fig, axes = plt.subplots(7, 1, sharex=True, figsize=(12, 11))
-    fig.canvas.manager.set_window_title("Eyeliner telemetry")
     panels = [
-        ("heading [deg]", ["heading_deg"], (0, 360)),
+        ("heading [deg]", ["heading_deg"], (-10, 370)),  # padded: a heading of exactly 0 was drawn on the axis edge
         ("spin rate [dps]", ["rate_dps"], None),
-        ("throttle", ["spinup", "throttle1", "throttle2", "modulation"], (-1.05, 1.05)),
+        ("throttle", ["spinup", "throttle1", "throttle2", "modulation"], None),  # autoscaled to the readouts
+        ("ESC rpm", ["esc1_rpm", "esc2_rpm"], None),
         ("stop logic", ["heading_cos", "M", "translation"], (-1.05, 1.05)),
         ("IMU radial (Y) high-g [m/s2]", ["imuA_hg_y", "imuB_hg_y"], None),
         ("link", ["lq", "rssi_rx"], (0, 110)),
-        ("battery [V]", ["vbat_v"], None),
+        ("battery [V]", ["vbat_v", "esc1_v", "esc2_v"], None),
+        ("ESC temp [C]", ["esc1_temp_c", "esc2_temp_c"], None),
     ]
+    fig, axes = plt.subplots(len(panels), 1, sharex=True, figsize=(12, 13))
+    fig.canvas.manager.set_window_title("Eyeliner telemetry")
     lines = {}
     for ax, (title, keys, ylim) in zip(axes, panels):
         for k in keys:
@@ -258,6 +272,9 @@ def run_plot(history, slow_state, stats, window, stop):
     keys = [k for _, ks, _ in panels for k in ks]
 
     def update(_):
+        if stop.is_set():  # --duration elapsed: close the window so plt.show() returns
+            plt.close(fig)
+            return []
         cols = history.columns(keys)
         if cols:
             t = cols["t"]
@@ -275,7 +292,8 @@ def run_plot(history, slow_state, stats, window, stop):
             sl = slow_state.get()
             status.set_text(
                 f"mode {MODE_NAMES.get(last['mode'], '?'):5s} {state:14s} hdg {last['heading_deg']:6.1f}  "
-                f"rate {last['rate_dps']:7.1f} dps  K {last['k']:5.1f} | vbat {last['vbat_v']:5.2f} V  "
+                f"rate {last['rate_dps']:7.1f} dps  K {last['k']:5.1f} imu {last['hdg_imu']} | vbat {last['vbat_v']:5.2f} V  "
+                f"esc1 {last['esc1_rpm']:6.0f} rpm {last['esc1_temp_c']:3d} C | "
                 f"chip {sl.get('chip_temp_c', float('nan')):4.1f} C | frames {rate:5.1f}/s  lost {lost}  "
                 f"dongle RSSI {last['dongle_rssi']} dBm")
         return list(lines.values()) + [status]
@@ -331,7 +349,8 @@ def main():
                 sl = slow_state.get()
                 with history.lock:
                     last = history.rows[-1][1] if history.rows else None
-                hdg = (f"hdg {last['heading_deg']:6.1f} mode {MODE_NAMES.get(last['mode'], '?')} vbat {last['vbat_v']:5.2f} V"
+                hdg = (f"hdg {last['heading_deg']:6.1f} mode {MODE_NAMES.get(last['mode'], '?')} vbat {last['vbat_v']:5.2f} V "
+                       f"esc1 {last['esc1_rpm']:6.0f} rpm {last['esc1_temp_c']:3d} C age {last['esc1_age_ds']}"
                        if last else "no fast frame yet")
                 print(f"{rate:5.1f} fast/s  total fast {nf} slow {ns} lost {lost} bad {decoder.bad} | {hdg} | "
                       f"chip {sl.get('chip_temp_c', float('nan')):4.1f} C", flush=True)

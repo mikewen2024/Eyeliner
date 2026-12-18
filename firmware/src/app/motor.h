@@ -8,15 +8,16 @@
  * AM32 needs continuously. The comms core reads motorGet() for telemetry.
  *
  * Two translation algorithms, selected by MOTOR_STOP_LOGIC in config.h:
- *   1 (default) pulse logic from the Beyblade Melty Brain Kit translate():
+ *   0 (default) original stopLogic from Motor_Control.ino: a symmetric
+ *     +-D*spinup dip/rise inside |heading . stick| > MOTOR_HEADING_THRESHOLD,
+ *     no throttle reversal unless MOTOR_REVERSE_THROTTLE.
+ *   1 pulse logic from the Beyblade Melty Brain Kit translate():
  *     twice per revolution, for MOTOR_PULSE_FRACTION of the rotation each, one
  *     motor ramps from the spin throttle towards MOTOR_PULSE_DECEL_TARGET and
  *     the other towards MOTOR_PULSE_ACCEL_TARGET, both linearly in the
  *     translation demand D. The first pulse is centred where the heading
  *     points along the right stick (motor 1 slows, motor 2 speeds up), the
  *     second 180 deg later with the roles swapped.
- *   0 legacy stopLogic from Motor_Control.ino: a symmetric +-D*spinup
- *     modulation inside |heading . stick| > MOTOR_HEADING_THRESHOLD.
  *
  * ESC pins: PIN_DSHOT_1 / PIN_DSHOT_2 from board_pins.h.
  */

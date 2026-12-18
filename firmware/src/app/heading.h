@@ -6,8 +6,10 @@
  * reads a snapshot with headingGet() for telemetry/LEDs.
  *
  * Port of LSM6DSV320XTR_Heading.ino: updateHeading + updateHeadingDotProduct.
- * One IMU, one radial axis (HEADING_IMU_INDEX / HEADING_AXIS in config.h); the
- * two-IMU version that removes the radius from the equation comes later.
+ * One IMU, one radial axis (HEADING_IMU_INDEX / HEADING_AXIS in config.h). If
+ * that IMU did not answer at init the other one is used instead (same axis;
+ * only |a| matters, so the mirrored mounting is harmless, but the radius and
+ * so K may differ). The two-IMU version that removes the radius comes later.
  */
 #pragma once
 
@@ -21,6 +23,7 @@ struct HeadingState {
   float    headingDeg;  // [0, 360)
   float    k;           // rate constant in use, deg/s per sqrt(m/s^2) (from CH10)
   uint32_t samples;     // IMU samples consumed
+  int8_t   imuIndex;    // IMU feeding the estimate: HEADING_IMU_INDEX if present, else the other; -1 = none
 };
 
 // Zeroes the filter and heading.
