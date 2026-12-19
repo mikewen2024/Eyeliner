@@ -1,7 +1,8 @@
 /**
  * @file main.cpp
- * @brief Eyeliner firmware entry: starts the control task on core 1 and the
- *        comms task on core 0, then retires Arduino's loop task.
+ * @brief Eyeliner firmware entry: starts the control, receiver and sensor
+ *        tasks on core 1 and the comms, telemetry and RSSI tasks on core 0,
+ *        then retires Arduino's loop task. Layout in config.h.
  *
  * Port of original_code/Main_DPD_Alliances.ino onto a two-core layout.
  * See config.h for the core assignment and build switches.
@@ -18,6 +19,7 @@
 #include "motor.h"
 #include "power.h"
 #include "receiver.h"
+#include "rssi_heading.h"
 #include "telemetry.h"
 
 /* ---------------------------------------------------------------------------
@@ -173,6 +175,19 @@ static void controlTask(void *) {
 
     // Heading: one radial high-g axis, rate constant K set by S1 (CH10)
     headingUpdate(imu, rxAuxAxis(rx, RX_CH_S1), motorSpinSign(mode), micros());
+#if RSSI_HEADING_ENABLE && !defined(BENCH_SIM)
+    // RSSI beacon reference: while SD is on, pull the integrated heading
+    // toward the beacon phase once per new estimate
+    {
+      static uint32_t lastRssiSeq = 0;
+      RssiHeadingEstimate est = rssiHeadingEstimate();
+      if (est.seq != lastRssiSeq) {
+        lastRssiSeq = est.seq;
+        if (est.valid && rssiHeadingSwitchOn())
+          headingApplyReference(rssiHeadingAt(est, motorSpinSign(mode), esp_timer_get_time()), RSSI_HEADING_GAIN);
+      }
+    }
+#endif
     PROF_MARK(1);
 
     // Kill: receiver failsafe, or SC held high
@@ -202,88 +217,185 @@ static void controlTask(void *) {
 }
 
 /* ---------------------------------------------------------------------------
- * Core 0: everything else.
+ * Shared between tasks: init results and per-task loop counters for the
+ * DISPLAY_SERIAL [cores] line, and the stats block that goes out in slow
+ * telemetry (written by comms once a second, read by the telemetry task).
+ * ------------------------------------------------------------------------- */
+static volatile bool     s_serialReady = false;
+static volatile bool     s_rxOk = false, s_ledsOk = false, s_telemOk = false;
+static volatile int      s_imus = 0;
+static volatile uint32_t s_rxLoops = 0, s_rxBusyMaxUs = 0;
+static volatile uint32_t s_sensorLoops = 0, s_sensorBusyMaxUs = 0;
+static volatile uint32_t s_telemLoops = 0, s_telemBusyMaxUs = 0;
+static volatile uint32_t s_rssiLoops = 0, s_rssiBusyMaxUs = 0;
+static SystemStats       s_stats = {};
+static portMUX_TYPE      s_statsLock = portMUX_INITIALIZER_UNLOCKED;
+
+static inline void trackBusy(uint32_t t0, volatile uint32_t &loops, volatile uint32_t &busyMax) {
+  uint32_t busy = micros() - t0;
+  if (busy > busyMax) busyMax = busy;
+  loops = loops + 1;
+}
+
+// Module init lines go over USB serial, which the comms task opens: wait for
+// it (bounded, so a missing host never holds the robot back)
+static void waitForSerial() {
+  uint32_t t0 = millis();
+  while (!s_serialReady && millis() - t0 < 4000) vTaskDelay(pdMS_TO_TICKS(5));
+}
+
+/* ---------------------------------------------------------------------------
+ * Core 1: receiver task. CRSF readout every RX_TASK_PERIOD_MS, so the control
+ * loop's snapshot is never older than that plus a frame whatever core 0 is
+ * doing. UART1 is opened here so its interrupt lands on this core.
+ * ------------------------------------------------------------------------- */
+static void receiverTask(void *) {
+  waitForSerial();
+  s_rxOk = receiverInit();
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(RX_TASK_PERIOD_MS));
+    uint32_t t0 = micros();
+    receiverUpdate();
+    trackBusy(t0, s_rxLoops, s_rxBusyMaxUs);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Core 1: sensor task. IMU reads (every IMU_READ_INTERVAL_MS) and LED frames
+ * share SCL (the strip clock is SCL diverted through the PCA9570 gate), so
+ * both live in this one task at a fixed SENSOR_TASK_PERIOD_MS cadence and can
+ * never interleave. I2C is brought up here so its interrupt lands on this core.
+ * ------------------------------------------------------------------------- */
+static void sensorTask(void *) {
+  waitForSerial();
+  s_imus = imuInit();
+  s_ledsOk = ledsInit();  // after imuInit: needs Wire
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(SENSOR_TASK_PERIOD_MS));
+    uint32_t t0 = micros();
+    imuUpdate();
+    ledsUpdate(headingGet(), motorGet());
+    trackBusy(t0, s_sensorLoops, s_sensorBusyMaxUs);
+  }
+}
+
+#ifdef ESP_NOW
+/* ---------------------------------------------------------------------------
+ * Core 0: telemetry task. Brings the WiFi driver + ESP-NOW up and sends the
+ * fast/slow frames on their own schedule (telemetryUpdate paces itself).
+ * The getters it snapshots are plain struct copies: a field torn by a
+ * preemption is one stale value in one frame, nothing more.
+ * ------------------------------------------------------------------------- */
+static void telemetryTask(void *) {
+  waitForSerial();
+  s_telemOk = telemetryInit();
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(1));
+    uint32_t t0 = micros();
+    SystemStats st;
+    portENTER_CRITICAL(&s_statsLock);
+    st = s_stats;
+    portEXIT_CRITICAL(&s_statsLock);
+    telemetryUpdate(receiverGet(), imuGet(), headingGet(), motorGet(), ledsGet(), powerGet(), escTelemGet(),
+                    rssiHeadingGet(), st, rssiHeadingWantsRadio());
+    trackBusy(t0, s_telemLoops, s_telemBusyMaxUs);
+  }
+}
+
+#if RSSI_HEADING_ENABLE
+/* ---------------------------------------------------------------------------
+ * Core 0: RSSI heading task. Switch, beacon statistics and (while SD is on)
+ * the periodic estimate, whose 1-2 ms of compute now stalls no other task.
+ * The receive callback itself runs in the WiFi task. Registration with
+ * ESP-NOW is retried inside rssiHeadingUpdate until the telemetry task has
+ * the radio up.
+ * ------------------------------------------------------------------------- */
+static void rssiTask(void *) {
+  waitForSerial();
+  rssiHeadingInit();
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(1));
+    uint32_t t0 = micros();
+    rssiHeadingUpdate(receiverGet(), headingGet());
+    trackBusy(t0, s_rssiLoops, s_rssiBusyMaxUs);
+  }
+}
+#endif
+#endif
+
+/* ---------------------------------------------------------------------------
+ * Core 0: comms task. USB serial, battery sense, ESC telemetry UARTs, the
+ * once-a-second statistics and all DISPLAY_SERIAL output.
  * ------------------------------------------------------------------------- */
 static void commsTask(void *) {
   // Serial is started here, not in setup(), so the USB-serial interrupt is
   // allocated on this core and never lands on the control core
   Serial.begin(115200);
-  Serial.setTxTimeoutMs(0);  // never block the comms loop on a host that isn't reading
+  Serial.setTxTimeoutMs(0);  // never block on a host that isn't reading
 #ifdef DISPLAY_SERIAL
   uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 3000) delay(10);
   Serial.println("\n=== Eyeliner ===");
 #endif
+  s_serialReady = true;
 
-  bool rxOk = receiverInit();
-  int imus = imuInit();
-  bool ledsOk = ledsInit();  // after imuInit: needs Wire
   powerInit();
   escTelemInit();
-#ifdef ESP_NOW
-  bool telemOk = telemetryInit();
-#else
-  bool telemOk = false;
-#endif
-#ifdef DISPLAY_SERIAL
-  Serial.printf("[comms] core %d, receiver %s, %d IMUs, PCA9570 %s, ESP-NOW %s\n", xPortGetCoreID(),
-                rxOk ? "up" : "FAILED", imus, ledsOk ? "ok" : "NO ACK",
-#ifdef ESP_NOW
-                telemOk ? "up" : "FAILED");
-#else
-                "off");
-#endif
-#else
-  (void)rxOk;
-  (void)imus;
-  (void)ledsOk;
-  (void)telemOk;
-#endif
   uint32_t loops = 0, busySum = 0, busyMax = 0;
-  static SystemStats stats = {};
   for (;;) {
     uint32_t tLoop = micros();
-    receiverUpdate();
-    imuUpdate();
-    ledsUpdate(headingGet(), motorGet());
     powerUpdate();
     escTelemUpdate();
-#ifdef ESP_NOW
-    telemetryUpdate(receiverGet(), imuGet(), headingGet(), motorGet(), ledsGet(), powerGet(), escTelemGet(), stats);
-#endif
 
     // Once a second: loop statistics (for telemetry and the DISPLAY_SERIAL line)
     static uint32_t lastStatsMs = 0, lastControlLoops = 0, lastUartBytes = 0;
     uint32_t nowMs = millis();
     if (nowMs - lastStatsMs >= 1000) {
-      // Scale the counts to a true per-second figure: a slow comms iteration
-      // (I2C timeout, serial) can stretch the window well past 1000 ms
+      // Scale the counts to a true per-second figure: a slow iteration (UART,
+      // serial) can stretch the window past 1000 ms
       uint32_t elapsedMs = nowMs - lastStatsMs;
       lastStatsMs = nowMs;
       uint32_t cl = s_controlLoops;
       ReceiverState rxs = receiverGet();
-      stats.commsLoopsPerS = (uint16_t)((uint64_t)loops * 1000 / elapsedMs);
-      stats.commsBusyMaxUs = (uint16_t)(busyMax > 65535 ? 65535 : busyMax);
+      SystemStats st;
+      st.commsLoopsPerS = (uint16_t)((uint64_t)loops * 1000 / elapsedMs);
+      st.commsBusyMaxUs = (uint16_t)(busyMax > 65535 ? 65535 : busyMax);
       uint32_t controlPerS = (uint32_t)((uint64_t)(cl - lastControlLoops) * 1000 / elapsedMs);
-      stats.controlLoopsPerS = (uint16_t)(controlPerS > 65535 ? 65535 : controlPerS);
-      stats.controlBusyMaxUs = (uint16_t)(s_controlBusyMaxUs > 65535 ? 65535 : s_controlBusyMaxUs);
-      stats.controlLatePerS = (uint16_t)(s_controlLateTicks > 65535 ? 65535 : s_controlLateTicks);
-      stats.uartBytesPerS = (uint16_t)(rxs.uartBytes - lastUartBytes);
+      st.controlLoopsPerS = (uint16_t)(controlPerS > 65535 ? 65535 : controlPerS);
+      st.controlBusyMaxUs = (uint16_t)(s_controlBusyMaxUs > 65535 ? 65535 : s_controlBusyMaxUs);
+      st.controlLatePerS = (uint16_t)(s_controlLateTicks > 65535 ? 65535 : s_controlLateTicks);
+      st.uartBytesPerS = (uint16_t)(rxs.uartBytes - lastUartBytes);
+      portENTER_CRITICAL(&s_statsLock);
+      s_stats = st;
+      portEXIT_CRITICAL(&s_statsLock);
 #ifdef DISPLAY_SERIAL
       uint32_t n = cl - lastControlLoops, sum = s_controlBusySumUs;
-      Serial.printf("[cores] comms core %d: %lu loops/s, busy avg %lu us max %lu us, uart %lu B/s | "
-                    "control core %d: %lu loops/s (target %d), busy avg %lu us max %lu us, late ticks %lu | motors %s\n",
-                    xPortGetCoreID(), (unsigned long)stats.commsLoopsPerS, (unsigned long)(loops ? busySum / loops : 0),
-                    (unsigned long)busyMax, (unsigned long)stats.uartBytesPerS, s_controlCore, (unsigned long)controlPerS,
-                    CONTROL_LOOP_HZ, (unsigned long)(n ? sum / n : 0), (unsigned long)s_controlBusyMaxUs,
-                    (unsigned long)s_controlLateTicks, s_motorsOk ? "ok" : "INIT FAILED");
+      Serial.printf("[cores] core 1: control %lu loops/s (target %d) busy avg %lu us max %lu us late %lu | receiver %lu/s max %lu us (%s, uart %lu B/s) | sensors %lu/s max %lu us (%d IMUs, PCA9570 %s)\n",
+                    (unsigned long)controlPerS, CONTROL_LOOP_HZ, (unsigned long)(n ? sum / n : 0),
+                    (unsigned long)s_controlBusyMaxUs, (unsigned long)s_controlLateTicks,
+                    (unsigned long)((uint64_t)s_rxLoops * 1000 / elapsedMs), (unsigned long)s_rxBusyMaxUs,
+                    s_rxOk ? "up" : "FAILED", (unsigned long)st.uartBytesPerS,
+                    (unsigned long)((uint64_t)s_sensorLoops * 1000 / elapsedMs), (unsigned long)s_sensorBusyMaxUs,
+                    s_imus, s_ledsOk ? "ok" : "NO ACK");
+      Serial.printf("[cores] core 0: comms %lu loops/s busy avg %lu us max %lu us | telem %lu/s max %lu us (ESP-NOW %s) | rssi %lu/s max %lu us | motors %s\n",
+                    (unsigned long)st.commsLoopsPerS, (unsigned long)(loops ? busySum / loops : 0), (unsigned long)busyMax,
+                    (unsigned long)((uint64_t)s_telemLoops * 1000 / elapsedMs), (unsigned long)s_telemBusyMaxUs,
+#ifdef ESP_NOW
+                    s_telemOk ? "up" : "FAILED",
+#else
+                    "off",
+#endif
+                    (unsigned long)((uint64_t)s_rssiLoops * 1000 / elapsedMs), (unsigned long)s_rssiBusyMaxUs,
+                    s_motorsOk ? "ok" : "INIT FAILED");
 #ifdef MOTORS
       {
         MotorOutputs mo = motorGet();
         Serial.printf("[dshot] send path: ESC1 %s, ESC2 %s\n",
                       mo.rmtChannel[0] >= 0 ? "direct" : "driver", mo.rmtChannel[1] >= 0 ? "direct" : "driver");
-        if (mo.rmtChannel[0] >= 0 || mo.rmtChannel[1] >= 0)
-          Serial.printf("[dshot] RMT TX channels %d %d\n", mo.rmtChannel[0], mo.rmtChannel[1]);
       }
 #endif
 #ifdef BENCH_SIM
@@ -318,6 +430,10 @@ static void commsTask(void *) {
       s_controlBusySumUs = 0;
       s_controlBusyMaxUs = 0;
       s_controlLateTicks = 0;
+      s_rxLoops = s_rxBusyMaxUs = 0;
+      s_sensorLoops = s_sensorBusyMaxUs = 0;
+      s_telemLoops = s_telemBusyMaxUs = 0;
+      s_rssiLoops = s_rssiBusyMaxUs = 0;
       lastControlLoops = cl;
       lastUartBytes = rxs.uartBytes;
       loops = busySum = busyMax = 0;
@@ -344,6 +460,20 @@ static void commsTask(void *) {
 #endif
                     (unsigned long)m.frames);
     }
+#if RSSI_HEADING_ENABLE && defined(ESP_NOW)
+    static uint32_t lastRssiMs = 0;
+    if (nowMs - lastRssiMs >= RSSI_HEADING_INTERVAL_MS * 2) {
+      lastRssiMs = nowMs;
+      RssiHeadingState r = rssiHeadingGet();
+      HeadingState hh = headingGet();
+      Serial.printf("[rssi] SD %4u %s | beacon %s %4lu/s rssi %d/%.1f/%d dBm | %s q %.2f period %.1f ms (imu %.1f, kScale %.3f) err %+6.1f deg | applied %+6.1f (%lu) | %lu est %lu locks, %lu us max %lu\n",
+                    r.switchUs, r.switchOn ? "ON " : "off", r.beaconOk ? "ok" : "--", (unsigned long)r.framesPerS,
+                    r.rssiMin == 127 ? 0 : r.rssiMin, r.rssiMean, r.rssiMax == -128 ? 0 : r.rssiMax,
+                    r.spinning ? "spin" : "idle", r.quality, r.periodUs * 1e-3f, r.imuPeriodUs * 1e-3f, r.kScale, r.errDeg,
+                    hh.rssiErrDeg, (unsigned long)hh.rssiCorrections, (unsigned long)r.estimates, (unsigned long)r.locks,
+                    (unsigned long)r.computeUs, (unsigned long)r.computeMaxUs);
+    }
+#endif
     static uint32_t lastEscMs = 0;
     if (nowMs - lastEscMs >= ESC_TELEM_PERIOD_MS) {
       lastEscMs = nowMs;
@@ -367,14 +497,26 @@ static void commsTask(void *) {
 void setup() {
   // Comms first: setup() runs on Arduino's loop task on core 1, and a control
   // loop that saturates core 1 (>= 20 kHz) would otherwise starve setup()
-  // before the comms task exists, leaving the board silent
+  // before the comms task exists, leaving the board silent. The core 1 helper
+  // tasks sleep until serial is up, so they cannot starve setup() either.
   xTaskCreatePinnedToCore(commsTask, "comms", COMMS_TASK_STACK, nullptr, COMMS_TASK_PRIORITY, nullptr,
                           COMMS_TASK_CORE);
+#ifdef ESP_NOW
+  xTaskCreatePinnedToCore(telemetryTask, "telem", TELEM_TASK_STACK, nullptr, TELEM_TASK_PRIORITY, nullptr,
+                          COMMS_TASK_CORE);
+#if RSSI_HEADING_ENABLE
+  xTaskCreatePinnedToCore(rssiTask, "rssi", RSSI_TASK_STACK, nullptr, RSSI_TASK_PRIORITY, nullptr, COMMS_TASK_CORE);
+#endif
+#endif
+  xTaskCreatePinnedToCore(receiverTask, "receiver", RX_TASK_STACK, nullptr, RX_TASK_PRIORITY, nullptr,
+                          CONTROL_TASK_CORE);
+  xTaskCreatePinnedToCore(sensorTask, "sensors", SENSOR_TASK_STACK, nullptr, SENSOR_TASK_PRIORITY, nullptr,
+                          CONTROL_TASK_CORE);
   xTaskCreatePinnedToCore(controlTask, "control", CONTROL_TASK_STACK, nullptr, CONTROL_TASK_PRIORITY, nullptr,
                           CONTROL_TASK_CORE);
 }
 
 void loop() {
-  // Work is in the two pinned tasks; free core 1 of the Arduino loop task.
+  // Work is in the pinned tasks; free core 1 of the Arduino loop task.
   vTaskDelete(nullptr);
 }

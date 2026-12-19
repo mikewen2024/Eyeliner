@@ -15,6 +15,7 @@ import argparse
 import collections
 import csv
 import datetime as dt
+import math
 import os
 import struct
 import sys
@@ -26,13 +27,14 @@ import serial.tools.list_ports
 
 # --- Frame layout: keep in sync with firmware/src/app/telemetry.h -------------------
 MAGIC = (ord("E"), ord("Y"))
-VERSION = 4
+VERSION = 5
 MOTOR_POLES = 14
 TYPE_FAST, TYPE_SLOW = 1, 2
 HDR_FMT = "<BBBBHH"  # magic0 magic1 type version len seq
 
 ESC_FMT = "IHHHBB"  # erpm, volts*100, amps*100, mAh, temp C, age (0.1 s, 255 = none)
-FAST_FMT = HDR_FMT + "I" + "fff" + "fffff" + "ff" + "ff" + "HH" + "BBBB" + "4h" + "18f" + "II" + "f" + ESC_FMT * 2
+RSSI_FMT = "hhHHHHBbbbBB"  # v5: err*10, applied*10, period/10us, beacon/s, kScale*1000, SE us, quality*255, mean, min, max, flags, pad
+FAST_FMT = HDR_FMT + "I" + "fff" + "fffff" + "ff" + "ff" + "HH" + "BBBB" + "4h" + "18f" + "II" + "f" + ESC_FMT * 2 + RSSI_FMT
 FAST_FIELDS = (
     ["magic0", "magic1", "type", "version", "len", "seq", "t_ms",
      "heading_deg", "rate_dps", "k",
@@ -43,10 +45,13 @@ FAST_FIELDS = (
     + [f"imu{n}_{q}_{a}" for n in ("A", "B") for q in ("acc", "gyr", "hg") for a in "xyz"]
     + ["imu_seq", "rx_seq", "vbat_v"]
     + [f"esc{n}_{q}" for n in (1, 2) for q in ("erpm", "v_cv", "a_ca", "mah", "temp_c", "age_ds")]
+    + ["rh_err10", "rh_applied10", "rh_period10", "rh_beacon_s", "rh_kscale1000", "rh_sw_us",
+       "rh_quality255", "rh_rssi_mean", "rh_rssi_min", "rh_rssi_max", "rh_flags", "rh_pad"]
 )
 # Derived from the fast frame after decoding (appended to the CSV and plottable)
-FAST_DERIVED = ["esc1_rpm", "esc2_rpm", "esc1_v", "esc2_v", "hdg_imu"]
-SLOW_FMT = HDR_FMT + "I" + "f" + "H" + "f" + "ff" + "HHHHH" + "II" + "I" + "I" + "II" + "I" + "BBBB" + "HH" + "IIII"
+FAST_DERIVED = ["esc1_rpm", "esc2_rpm", "esc1_v", "esc2_v", "hdg_imu",
+                "rh_err_deg", "rh_applied_deg", "rh_rpm", "rh_quality", "rh_kscale", "rh_state"]
+SLOW_FMT = HDR_FMT + "I" + "f" + "H" + "f" + "ff" + "HHHHH" + "II" + "I" + "I" + "II" + "I" + "BBBB" + "HH" + "IIII" + "IIHH"
 SLOW_FIELDS = [
     "magic0", "magic1", "type", "version", "len", "seq", "t_ms",
     "vbat_v", "vbat_sense_mv", "chip_temp_c", "imuA_temp_c", "imuB_temp_c",
@@ -55,12 +60,14 @@ SLOW_FIELDS = [
     "free_heap", "led_mode", "imu_present_mask", "pca_ok", "pad",
     "control_late_s", "control_loop_hz",
     "esc1_packets", "esc2_packets", "esc1_crc_errors", "esc2_crc_errors",
+    "rh_estimates", "rh_locks", "rh_compute_max_us", "rh_corrections",
 ]
 assert len(FAST_FIELDS) == len(struct.unpack(FAST_FMT, bytes(struct.calcsize(FAST_FMT))))
 assert len(SLOW_FIELDS) == len(struct.unpack(SLOW_FMT, bytes(struct.calcsize(SLOW_FMT))))
 FAST_LEN, SLOW_LEN = struct.calcsize(FAST_FMT), struct.calcsize(SLOW_FMT)
 
 FLAG_RX_SAFE, FLAG_LINK_UP, FLAG_KILLED, FLAG_ARMED_1, FLAG_ARMED_2, FLAG_LED_ARC, FLAG_HDG_IMU_B = (1 << i for i in range(7))
+RH_SWITCH, RH_VALID, RH_BEACON, RH_SPINNING = (1 << i for i in range(4))
 MODE_NAMES = {0: "melty", 1: "tank", 2: "flip"}
 
 DONGLE_SERIAL = "E0:72:A1:F7:D0:E8"   # the telemetry XIAO
@@ -128,6 +135,16 @@ class Decoder:
                 d[f"esc{n}_rpm"] = float("nan") if stale else d[f"esc{n}_erpm"] * 2.0 / MOTOR_POLES
                 d[f"esc{n}_v"] = float("nan") if stale else d[f"esc{n}_v_cv"] / 100.0
             d["hdg_imu"] = "B" if d["flags"] & FLAG_HDG_IMU_B else "A"
+            rf = d["rh_flags"]
+            valid = bool(rf & RH_VALID)
+            d["rh_err_deg"] = d["rh_err10"] / 10.0 if valid else float("nan")
+            d["rh_applied_deg"] = d["rh_applied10"] / 10.0 if rf & RH_SWITCH else float("nan")
+            d["rh_rpm"] = 60e6 / (d["rh_period10"] * 10.0) if valid and d["rh_period10"] else float("nan")
+            d["rh_quality"] = d["rh_quality255"] / 255.0
+            d["rh_kscale"] = d["rh_kscale1000"] / 1000.0 if valid else float("nan")
+            # disabled: SD off (accelerometer heading only); no lock: SD on, no RSSI
+            # estimate; locked: SD on and the RSSI reference is correcting the heading
+            d["rh_state"] = "disabled" if not rf & RH_SWITCH else ("locked" if valid else "no lock")
             return d
         if typ == TYPE_SLOW and ln == SLOW_LEN:
             return dict(zip(SLOW_FIELDS, struct.unpack(SLOW_FMT, frame)))
@@ -238,6 +255,34 @@ class History:
             return out
 
 
+BATT_LOW_V_PER_CELL = 3.0
+
+
+class Battery:
+    """Cell count from the first pack voltage seen (ceil((V - 0.4) / 4.35)); low when a cell is under 3 V."""
+
+    def __init__(self):
+        self.cells = 0
+        self.v0 = float("nan")
+
+    def update(self, v):
+        # Re-evaluate when a pack is plugged in after the first frame (voltage
+        # jumps well above the first reading) or pulled (back under 3 V)
+        if self.cells and (v > self.v0 + 1.5 or v < 3.0):
+            self.cells = 0
+        if self.cells == 0 and v > 3.0:
+            self.v0 = v
+            self.cells = max(1, math.ceil((v - 0.4) / 4.35))
+
+    def low(self, v):
+        return self.cells > 0 and v > 3.0 and v / self.cells < BATT_LOW_V_PER_CELL
+
+    def label(self, v):
+        if not self.cells:
+            return f"vbat {v:5.2f} V"
+        return f"vbat {v:5.2f} V  {self.cells}S {v / self.cells:4.2f} V/cell" + ("  LOW BATTERY" if self.low(v) else "")
+
+
 def run_plot(history, slow_state, stats, window, stop):
     import matplotlib
     import matplotlib.pyplot as plt
@@ -246,6 +291,8 @@ def run_plot(history, slow_state, stats, window, stop):
     plt.rcParams["toolbar"] = "None"
     panels = [
         ("heading [deg]", ["heading_deg"], (-10, 370)),  # padded: a heading of exactly 0 was drawn on the axis edge
+        ("RSSI ref err [deg]", ["rh_err_deg", "rh_applied_deg"], (-190, 190)),
+        ("RSSI ref quality / beacon", ["rh_quality", "rh_rssi_mean"], None),
         ("spin rate [dps]", ["rate_dps"], None),
         ("throttle", ["spinup", "throttle1", "throttle2", "modulation"], None),  # autoscaled to the readouts
         ("ESC rpm", ["esc1_rpm", "esc2_rpm"], None),
@@ -255,7 +302,7 @@ def run_plot(history, slow_state, stats, window, stop):
         ("battery [V]", ["vbat_v", "esc1_v", "esc2_v"], None),
         ("ESC temp [C]", ["esc1_temp_c", "esc2_temp_c"], None),
     ]
-    fig, axes = plt.subplots(len(panels), 1, sharex=True, figsize=(12, 13))
+    fig, axes = plt.subplots(len(panels), 1, sharex=True, figsize=(12, 15))
     fig.canvas.manager.set_window_title("Eyeliner telemetry")
     lines = {}
     for ax, (title, keys, ylim) in zip(axes, panels):
@@ -269,6 +316,8 @@ def run_plot(history, slow_state, stats, window, stop):
             ax.set_ylim(*ylim)
     axes[-1].set_xlabel("seconds ago")
     status = fig.text(0.01, 0.995, "", va="top", fontsize=9, family="monospace")
+    vbat_text = fig.text(0.01, 0.962, "", va="top", fontsize=11, family="monospace", weight="bold")
+    batt = Battery()
     keys = [k for _, ks, _ in panels for k in ks]
 
     def update(_):
@@ -292,15 +341,23 @@ def run_plot(history, slow_state, stats, window, stop):
             sl = slow_state.get()
             status.set_text(
                 f"mode {MODE_NAMES.get(last['mode'], '?'):5s} {state:14s} hdg {last['heading_deg']:6.1f}  "
-                f"rate {last['rate_dps']:7.1f} dps  K {last['k']:5.1f} imu {last['hdg_imu']} | vbat {last['vbat_v']:5.2f} V  "
+                f"rate {last['rate_dps']:7.1f} dps  K {last['k']:5.1f} imu {last['hdg_imu']} | "
                 f"esc1 {last['esc1_rpm']:6.0f} rpm {last['esc1_temp_c']:3d} C | "
                 f"chip {sl.get('chip_temp_c', float('nan')):4.1f} C | frames {rate:5.1f}/s  lost {lost}  "
-                f"dongle RSSI {last['dongle_rssi']} dBm")
-        return list(lines.values()) + [status]
+                f"dongle RSSI {last['dongle_rssi']} dBm\n"
+                f"RSSI heading: {last['rh_state']:8s} SD {last['rh_sw_us']:4d} us  beacon {last['rh_beacon_s']:4d}/s "
+                f"{last['rh_rssi_min']:4d}/{last['rh_rssi_mean']:4d}/{last['rh_rssi_max']:4d} dBm  q {last['rh_quality']:.2f}  "
+                f"ref {last['rh_rpm']:6.0f} rpm  kScale {last['rh_kscale']:.3f}  err {last['rh_err_deg']:+6.1f}  "
+                f"applied {last['rh_applied_deg']:+6.1f} deg")
+            v = last["vbat_v"]
+            batt.update(v)
+            vbat_text.set_text(batt.label(v))
+            vbat_text.set_color("red" if batt.low(v) else "black")
+        return list(lines.values()) + [status, vbat_text]
 
     ani = FuncAnimation(fig, update, interval=50, blit=False, cache_frame_data=False)
     fig.canvas.mpl_connect("close_event", lambda _e: stop.set())
-    plt.tight_layout(rect=(0, 0, 1, 0.97))
+    plt.tight_layout(rect=(0, 0, 1, 0.955))
     plt.show()
     stop.set()
     return ani
@@ -343,14 +400,19 @@ def main():
     t_start = time.time()
     try:
         if args.no_plot:
+            batt = Battery()
             while not stop.is_set():
                 time.sleep(1.0)
                 rate, nf, ns, lost = stats.rate()
                 sl = slow_state.get()
                 with history.lock:
                     last = history.rows[-1][1] if history.rows else None
-                hdg = (f"hdg {last['heading_deg']:6.1f} mode {MODE_NAMES.get(last['mode'], '?')} vbat {last['vbat_v']:5.2f} V "
-                       f"esc1 {last['esc1_rpm']:6.0f} rpm {last['esc1_temp_c']:3d} C age {last['esc1_age_ds']}"
+                if last:
+                    batt.update(last["vbat_v"])
+                hdg = (f"hdg {last['heading_deg']:6.1f} mode {MODE_NAMES.get(last['mode'], '?')} {batt.label(last['vbat_v'])} "
+                       f"esc1 {last['esc1_rpm']:6.0f} rpm {last['esc1_temp_c']:3d} C age {last['esc1_age_ds']} | "
+                       f"RSSI heading {last['rh_state']} SD {last['rh_sw_us']} beacon {last['rh_beacon_s']}/s "
+                       f"{last['rh_rssi_mean']} dBm q {last['rh_quality']:.2f} err {last['rh_err_deg']:+.1f}"
                        if last else "no fast frame yet")
                 print(f"{rate:5.1f} fast/s  total fast {nf} slow {ns} lost {lost} bad {decoder.bad} | {hdg} | "
                       f"chip {sl.get('chip_temp_c', float('nan')):4.1f} C", flush=True)

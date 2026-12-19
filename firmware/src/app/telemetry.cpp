@@ -89,7 +89,8 @@ static void send(const void *frame, size_t len, uint32_t &sentCounter) {
 }
 
 void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const HeadingState &h, const MotorOutputs &m,
-                     const LedState &led, const PowerState &pwr, const EscTelemState &esc, const SystemStats &stats) {
+                     const LedState &led, const PowerState &pwr, const EscTelemState &esc, const RssiHeadingState &rh,
+                     const SystemStats &stats, bool keepRadio) {
   uint32_t now = millis();
   // Init can fail early in boot (WiFi driver not up yet): keep retrying once
   // a second rather than staying silent for the whole run
@@ -103,16 +104,19 @@ void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const Heading
     s_nextFastMs = s_nextSlowMs = now;
   }
 
-  // SA switch: start or stop the radio on a change, then send nothing while off
+  // SA switch: start or stop the radio on a change, then send nothing while
+  // off. With keepRadio the driver stays up (beacon receive) and only the
+  // frames stop.
   bool enable = rxChannelUs(rx, TELEM_ENABLE_CHANNEL) > TELEM_ENABLE_US;
-  if (enable != s_stats.enabled) {
-    s_stats.enabled = enable;
-    if (enable) {
+  bool radioWanted = enable || keepRadio;
+  if (radioWanted != s_stats.radioOn) {
+    if (radioWanted) {
       if (radioStart()) { s_nextFastMs = now; s_nextSlowMs = now; }
     } else {
       radioStop();
     }
   }
+  s_stats.enabled = enable;
   if (!enable || !s_stats.radioOn) return;
 
   if ((int32_t)(now - s_nextFastMs) >= 0) {
@@ -165,6 +169,26 @@ void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const Heading
       uint32_t age = (now - e.lastMs) / 100;
       f.esc[n].ageDs = (uint8_t)(!e.valid ? 255 : (age > 254 ? 254 : age));
     }
+    {
+      TelemRssiHdg &r = f.rssiHdg;
+      r.errDeg10 = (int16_t)lrintf(rh.errDeg * 10.0f);
+      r.appliedDeg10 = (int16_t)lrintf(h.rssiErrDeg * 10.0f);
+      float p10 = rh.periodUs / 10.0f;
+      r.periodUs10 = (uint16_t)(p10 < 0.0f ? 0 : p10 > 65535.0f ? 65535 : p10);
+      r.beaconPerS = (uint16_t)(rh.framesPerS > 65535 ? 65535 : rh.framesPerS);
+      float ks = rh.kScale * 1000.0f;
+      r.kScale1000 = (uint16_t)(ks < 0.0f ? 0 : ks > 65535.0f ? 65535 : ks);
+      r.switchUs = rh.switchUs;
+      float q = rh.quality * 255.0f;
+      r.quality = (uint8_t)(q < 0.0f ? 0 : q > 255.0f ? 255 : q);
+      r.rssiMean = (int8_t)lrintf(rh.rssiMean);
+      r.rssiMin = rh.rssiMin == 127 ? 0 : rh.rssiMin;
+      r.rssiMax = rh.rssiMax == -128 ? 0 : rh.rssiMax;
+      r.flags = (rh.switchOn ? TELEM_RSSI_SWITCH : 0) | (rh.beaconOk ? TELEM_RSSI_BEACON : 0) |
+                (rh.spinning ? TELEM_RSSI_SPINNING : 0);
+      RssiHeadingEstimate est = rssiHeadingEstimate();
+      if (est.valid) r.flags |= TELEM_RSSI_VALID;
+    }
     send(&f, sizeof(f), s_stats.sentFast);
   }
 
@@ -201,6 +225,10 @@ void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const Heading
       s.escPackets[n] = esc.esc[n].packets;
       s.escCrcErrors[n] = esc.esc[n].crcErrors;
     }
+    s.rssiEstimates = rh.estimates;
+    s.rssiLocks = rh.locks;
+    s.rssiComputeMaxUs = (uint16_t)(rh.computeMaxUs > 65535 ? 65535 : rh.computeMaxUs);
+    s.rssiCorrections = (uint16_t)h.rssiCorrections;
     send(&s, sizeof(s), s_stats.sentSlow);
   }
 }

@@ -7,9 +7,14 @@
  *   MOTORS          actually drive the ESCs (otherwise the control loop runs dry)
  *   ESP_NOW         bring up the ESP-NOW link on the comms core
  *
- * Core layout (ESP32-S3 has cores 0 and 1):
- *   core 1  control task: heading estimate + motor control, nothing else
- *   core 0  comms task:   receiver, telemetry, ESP-NOW, LEDs, housekeeping
+ * Core layout (ESP32-S3 has cores 0 and 1), one FreeRTOS task per line:
+ *   core 1  control   heading estimate + motor control, timer paced (highest)
+ *           receiver  CRSF readout from UART1 at RX_TASK_PERIOD_MS
+ *           sensors   IMU reads + LED frames (they share SCL) at SENSOR_TASK_PERIOD_MS
+ *   core 0  comms     power, ESC telemetry UARTs, statistics, DISPLAY_SERIAL
+ *           telem     ESP-NOW telemetry frames (and the WiFi driver, whose own
+ *                     task also runs on core 0)
+ *           rssi      RSSI beacon heading estimator (1-2 ms bursts, lowest)
  * Arduino's own loopTask also lives on core 1; main.cpp deletes it after setup.
  */
 #pragma once
@@ -63,6 +68,20 @@
 #define COMMS_TASK_CORE 0
 #define COMMS_TASK_PRIORITY 5
 #define COMMS_TASK_STACK 8192
+
+// Core 1 beside the control task (both below its priority, so the control
+// loop preempts them; a frame of LED clocks or an I2C read just pauses)
+#define RX_TASK_PRIORITY 8       // CRSF readout
+#define RX_TASK_STACK 6144
+#define RX_TASK_PERIOD_MS 1
+#define SENSOR_TASK_PRIORITY 7   // IMU reads + LED frames: one task, they share SCL
+#define SENSOR_TASK_STACK 6144
+#define SENSOR_TASK_PERIOD_MS 1
+// Core 0 beside the comms task
+#define TELEM_TASK_PRIORITY 6    // ESP-NOW telemetry frames
+#define TELEM_TASK_STACK 4096
+#define RSSI_TASK_PRIORITY 4     // RSSI heading estimator: its 1-2 ms bursts stall nothing else
+#define RSSI_TASK_STACK 4096
 
 /* ---------------------------------------------------------------------------
  * Receiver (CRSF / ELRS on UART1, pins from board_pins.h)
@@ -152,10 +171,10 @@
 #define HEADING_USE_HIGH_G 1 // 1 = 320 g channel (needed above ~540 rpm), 0 = 16 g
 #endif
 #ifndef HEADING_K_MIN
-#define HEADING_K_MIN 1040.0f
+#define HEADING_K_MIN 1020.0f
 #endif
 #ifndef HEADING_K_MAX
-#define HEADING_K_MAX 1060.0f
+#define HEADING_K_MAX 1120.0f
 #endif
 #ifndef HEADING_ACCEL_DEAD_ZONE
 #define HEADING_ACCEL_DEAD_ZONE 2.0f // m/s^2 below this counts as not spinning (~12 deg of tilt on the radial axis; was 4.0)
@@ -164,7 +183,7 @@
 // IMU_READ_INTERVAL_MS). Time constant ~ IMU_READ_INTERVAL_MS / ratio:
 // 0.05 -> ~400 ms, 0.2 -> ~100 ms, 1.0 -> no filtering.
 #ifndef HEADING_LOW_PASS_RATIO
-#define HEADING_LOW_PASS_RATIO 0.1f
+#define HEADING_LOW_PASS_RATIO 0.075f
 #endif
 
 // How often the DISPLAY_SERIAL heading line is printed (by the comms core)
@@ -302,7 +321,7 @@
 #define MOTOR_HEADING_THRESHOLD 0.96f // |cos| above this (+-16 deg): stick direction is aligned with heading (old main sketch: 0.96)
 #endif
 #ifndef MOTOR_AGGRESSION
-#define MOTOR_AGGRESSION 1.0f // 0..1, how hard dips/rises push towards the limits
+#define MOTOR_AGGRESSION 0.75f // 0..1, how hard dips/rises push towards the limits
 #endif
 #ifndef MOTOR_REVERSE_THROTTLE
 #define MOTOR_REVERSE_THROTTLE 0 // 1 = braking side may reverse, 0 = only dips
@@ -406,7 +425,7 @@
 #define LED_REFRESH_MS 250 // keepalive resend of an unchanged pattern
 #endif
 #ifndef LED_ARC_CENTER_DEG
-#define LED_ARC_CENTER_DEG 135.0f // "forward" heading, from the old indicateHeading (125..145)
+#define LED_ARC_CENTER_DEG 315.0f // "forward" heading, from the old indicateHeading (125..145)
 #endif
 #ifndef LED_ARC_HALF_WIDTH_DEG
 #define LED_ARC_HALF_WIDTH_DEG 10.0f
@@ -443,6 +462,71 @@
 #endif
 #ifndef VBAT_RATIO
 #define VBAT_RATIO VBAT_DIVIDER_RATIO // 11.0 from board_pins.h
+#endif
+
+/* ---------------------------------------------------------------------------
+ * RSSI heading reference (comms core estimator, control core correction).
+ * The dongle broadcasts a beacon (espnow_dongle_beacon env, ~3 kHz, 24M PHY);
+ * the robot interpolates each frame's RSSI onto a 100 us grid and, every
+ * RSSI_HEADING_INTERVAL_MS, autocorrelates over lags around the accelerometer
+ * period to find the true period and the phase at which the RSSI peaks.
+ * While SE is held (RSSI_HEADING_SWITCH_*) the control core pulls the
+ * integrated heading toward that reference by RSSI_HEADING_GAIN of the error
+ * per estimate. See rssi_heading.h.
+ * ------------------------------------------------------------------------- */
+#ifndef RSSI_HEADING_ENABLE
+#define RSSI_HEADING_ENABLE 1 // 0 compiles the module out of the loop
+#endif
+#ifndef RSSI_HEADING_CHANNEL
+#define RSSI_HEADING_CHANNEL RX_CH_SD // SD toggle: on = RSSI correction enabled
+#endif
+#ifndef RSSI_HEADING_SWITCH_US
+#define RSSI_HEADING_SWITCH_US 1500 // SD pulse width threshold for "on" (2-position switch: ~1000 / ~2000 us)
+#endif
+#ifndef RSSI_HEADING_SWITCH_ABOVE
+#define RSSI_HEADING_SWITCH_ABOVE 1 // 1 = on when above the threshold, 0 = on when below (check the rh_sw_us telemetry field)
+#endif
+#ifndef RSSI_HEADING_INTERVAL_MS
+#define RSSI_HEADING_INTERVAL_MS 100 // estimate (and correction) period
+#endif
+#ifndef RSSI_HEADING_ESTIMATE_ALWAYS
+#define RSSI_HEADING_ESTIMATE_ALWAYS 0 // 0 = grid + estimator run only while SD is on (no core 0 time otherwise); 1 = bench: whenever beacon + spinning
+#endif
+#ifndef RSSI_HEADING_GAIN
+#define RSSI_HEADING_GAIN 1.0f // fraction of the heading error applied per estimate (1 = snap to the RSSI reference)
+#endif
+#ifndef RSSI_HEADING_PHASE_OFFSET_DEG
+#define RSSI_HEADING_PHASE_OFFSET_DEG 0.0f // heading (deg) at the moment the RSSI peaks: calibrate against the LED arc
+#endif
+#ifndef RSSI_HEADING_SPAN
+#define RSSI_HEADING_SPAN 0.4f // lag search = IMU period * (1 +- SPAN); 0.5 would reach the half-period harmonic
+#endif
+#ifndef RSSI_HEADING_LAGS
+#define RSSI_HEADING_LAGS 80 // coarse lags across the span (then a fine search), bounds the compute time
+#endif
+#ifndef RSSI_HEADING_MIN_LAG
+#define RSSI_HEADING_MIN_LAG 40 // samples of GRID_US: 4 ms = 15 000 rpm (sim: locks to 12 000 rpm with a 3 kHz beacon)
+#endif
+#ifndef RSSI_HEADING_MAX_LAG
+#define RSSI_HEADING_MAX_LAG 2000 // 200 ms = 300 rpm
+#endif
+#ifndef RSSI_HEADING_MIN_QUALITY
+#define RSSI_HEADING_MIN_QUALITY 0.2f // 1 - minErr/meanErr; beacon noise alone stays below 0.17 (sim)
+#endif
+#ifndef RSSI_HEADING_IQ_PERIODS
+#define RSSI_HEADING_IQ_PERIODS 4 // periods of RSSI used for the phase fit
+#endif
+#ifndef RSSI_HEADING_MIN_RATE_DPS
+#define RSSI_HEADING_MIN_RATE_DPS 3000.0f // no estimates below this spin rate (500 rpm)
+#endif
+#ifndef RSSI_HEADING_GRID_US
+#define RSSI_HEADING_GRID_US 100
+#endif
+#ifndef RSSI_HEADING_RING
+#define RSSI_HEADING_RING 6000 // 600 ms of grid samples
+#endif
+#ifndef RSSI_HEADING_BEACON_GAP_MS
+#define RSSI_HEADING_BEACON_GAP_MS 250 // a longer gap restarts the grid, currently trying out some higher values since it stalls the rest of the control loop
 #endif
 
 /* ---------------------------------------------------------------------------

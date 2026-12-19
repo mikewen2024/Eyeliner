@@ -20,10 +20,11 @@
 #include "motor.h"
 #include "power.h"
 #include "receiver.h"
+#include "rssi_heading.h"
 
 #define TELEM_MAGIC0      'E'
 #define TELEM_MAGIC1      'Y'
-#define TELEM_VERSION     4
+#define TELEM_VERSION     5
 #define TELEM_TYPE_FAST   1
 #define TELEM_TYPE_SLOW   2
 
@@ -60,6 +61,24 @@ struct __attribute__((packed)) TelemEsc {
   uint8_t  ageDs;            // deciseconds since the last packet, 255 = none / stale
 };
 
+// v5: RSSI beacon heading reference
+#define TELEM_RSSI_SWITCH   (1u << 0)  // SD on: corrections applied
+#define TELEM_RSSI_VALID    (1u << 1)  // last estimate locked
+#define TELEM_RSSI_BEACON   (1u << 2)  // beacon frames arriving
+#define TELEM_RSSI_SPINNING (1u << 3)  // IMU rate above the estimator minimum
+struct __attribute__((packed)) TelemRssiHdg {
+  int16_t  errDeg10;         // reference minus integrated heading, deg * 10 (last estimate)
+  int16_t  appliedDeg10;     // last correction actually applied on the control core, deg * 10
+  uint16_t periodUs10;       // RSSI period / 10 us (0 = none)
+  uint16_t beaconPerS;       // beacon frames received per second
+  uint16_t kScale1000;       // imuPeriod / rssiPeriod * 1000 (1000 = K agrees)
+  uint16_t switchUs;         // raw RSSI switch (SD) pulse width
+  uint8_t  quality;          // valley depth * 255
+  int8_t   rssiMean, rssiMin, rssiMax;  // dBm over the last second
+  uint8_t  flags;            // TELEM_RSSI_*
+  uint8_t  pad;
+};
+
 // Group 1
 struct __attribute__((packed)) TelemFast {
   TelemHeader hdr;
@@ -85,6 +104,7 @@ struct __attribute__((packed)) TelemFast {
   uint32_t rxSeq;
   float    vbatV;            // v3: VCC_HV, volts, sampled every VBAT_INTERVAL_MS
   TelemEsc esc[2];           // v4: ESC1, ESC2
+  TelemRssiHdg rssiHdg;      // v5
 };
 
 // Loop statistics gathered by main.cpp once a second
@@ -119,6 +139,10 @@ struct __attribute__((packed)) TelemSlow {
   uint16_t controlLoopHz;    // v2: configured CONTROL_LOOP_HZ
   uint32_t escPackets[2];    // v4: CRC-clean ESC telemetry packets since boot
   uint32_t escCrcErrors[2];  // v4: rejected ESC telemetry packets
+  uint32_t rssiEstimates;    // v5: RSSI heading estimate attempts
+  uint32_t rssiLocks;        // v5: estimates accepted
+  uint16_t rssiComputeMaxUs; // v5: longest estimate since the last slow frame
+  uint16_t rssiCorrections;  // v5: corrections applied on the control core since boot (wraps)
 };
 
 static_assert(sizeof(TelemFast) <= 250, "TelemFast exceeds one ESP-NOW frame");
@@ -136,8 +160,11 @@ bool telemetryInit();
 
 // Applies the SA enable switch (starting/stopping the radio) and sends whichever
 // groups are due. Call from the comms loop.
+// keepRadio: another module (the RSSI beacon receiver) needs the WiFi driver
+// up even while SA has telemetry frames switched off.
 void telemetryUpdate(const ReceiverState &rx, const ImuState &imu, const HeadingState &h, const MotorOutputs &m,
-                     const LedState &led, const PowerState &pwr, const EscTelemState &esc, const SystemStats &stats);
+                     const LedState &led, const PowerState &pwr, const EscTelemState &esc, const RssiHeadingState &rh,
+                     const SystemStats &stats, bool keepRadio);
 
 TelemetryStats telemetryStats();
 

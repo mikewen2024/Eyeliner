@@ -24,6 +24,9 @@ struct HeadingState {
   float    k;           // rate constant in use, deg/s per sqrt(m/s^2) (from CH10)
   uint32_t samples;     // IMU samples consumed
   int8_t   imuIndex;    // IMU feeding the estimate: HEADING_IMU_INDEX if present, else the other; -1 = none
+  int8_t   spinSign;    // +1 / -1 as last passed to headingUpdate
+  float    rssiErrDeg;  // last RSSI correction: reference minus integrated heading before the step, +-180
+  uint32_t rssiCorrections;
 };
 
 // Zeroes the filter and heading.
@@ -43,6 +46,10 @@ float headingDot(float tx, float ty);
 // [0, 360): 0 when the heading points along the stick, 180 when opposite.
 // Returns 0 when the stick is centred.
 float headingRelativeDeg(float tx, float ty);
+
+// RSSI reference correction (control core): pull the heading toward
+// referenceDeg by gain (0..1) of the wrapped error. Records the error.
+void headingApplyReference(float referenceDeg, float gain);
 
 float headingDegrees();
 float headingRateDps();

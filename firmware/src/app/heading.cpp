@@ -7,7 +7,7 @@
 
 static_assert(HEADING_IMU_INDEX >= 0 && HEADING_IMU_INDEX < IMU_COUNT, "HEADING_IMU_INDEX out of range");
 static_assert(HEADING_AXIS == 0 || HEADING_AXIS == 1, "HEADING_AXIS is 0 (X) or 1 (Y); Z points up");
-static_assert(HEADING_K_MIN > 0.0f && HEADING_K_MAX >= HEADING_K_MIN, "HEADING_K_MIN/MAX: 0 < min <= max");
+static_assert(HEADING_K_MIN > 0.0f && HEADING_K_MAX > 0.0f, "HEADING_K_MIN/MAX must be positive (min > max just reverses S1)");
 
 static const float kRadPerDeg = 0.01745329f;
 
@@ -22,17 +22,27 @@ void headingReset() {
   memset(&s_state, 0, sizeof(s_state));
   s_lastImuSeq = 0;
   s_haveTime = false;
+  s_state.imuIndex = -1;
   portENTER_CRITICAL(&s_lock);
   s_shared = s_state;
   portEXIT_CRITICAL(&s_lock);
 }
 
 void headingUpdate(const ImuState &imu, float trimAxis, int spinSign, uint32_t nowUs) {
-  // New IMU sample: run the low-pass once, like the old 20 ms read
+  // New IMU sample: run the low-pass once, like the old 20 ms read.
+  // Source IMU: HEADING_IMU_INDEX if it answered at init, else the other one
+  // (board 1's 0x6A is dead), else none: the heading then stays put.
   if (imu.seq != s_lastImuSeq) {
     s_lastImuSeq = imu.seq;
-    const ImuSample &s = imu.imu[HEADING_IMU_INDEX];
-    if (s.present) {
+    int idx = -1;
+    if (imu.imu[HEADING_IMU_INDEX].present) idx = HEADING_IMU_INDEX;
+    else {
+      for (int i = 0; i < IMU_COUNT; i++)
+        if (imu.imu[i].present) { idx = i; break; }
+    }
+    s_state.imuIndex = (int8_t)idx;
+    if (idx >= 0) {
+      const ImuSample &s = imu.imu[idx];
 #if HEADING_USE_HIGH_G
       float a = s.accelHg[HEADING_AXIS];
 #else
@@ -61,6 +71,7 @@ void headingUpdate(const ImuState &imu, float trimAxis, int spinSign, uint32_t n
   }
   s_lastUs = nowUs;
   s_haveTime = true;
+  s_state.spinSign = (int8_t)(spinSign < 0 ? -1 : 1);
 
   portENTER_CRITICAL(&s_lock);
   s_shared = s_state;
@@ -82,6 +93,21 @@ float headingRelativeDeg(float tx, float ty) {
   if (rel < 0.0f) rel += 360.0f;
   else if (rel >= 360.0f) rel -= 360.0f;
   return rel;
+}
+
+void headingApplyReference(float referenceDeg, float gain) {
+  float e = referenceDeg - s_state.headingDeg;
+  while (e > 180.0f) e -= 360.0f;
+  while (e <= -180.0f) e += 360.0f;
+  s_state.rssiErrDeg = e;
+  s_state.rssiCorrections++;
+  float h = s_state.headingDeg + gain * e;
+  while (h >= 360.0f) h -= 360.0f;
+  while (h < 0.0f) h += 360.0f;
+  s_state.headingDeg = h;
+  portENTER_CRITICAL(&s_lock);
+  s_shared = s_state;
+  portEXIT_CRITICAL(&s_lock);
 }
 
 float headingDegrees() { return s_state.headingDeg; }
